@@ -2,30 +2,16 @@
 	'use strict';
 
 	const active = new Set();
-	const batchSummaries = new Map();
-	const cacheLookupsPending = new Set();
-	const cacheLookupsDone = new Set();
 	const config = () => window.context?.extensions?.fetch_and_summarize;
 
-	function rememberBatchSummary(id, data) {
-		const item = {
-			summary: data.summary,
-			source: data.source === 'feed' ? 'feed' : 'article',
-		};
-		batchSummaries.delete(id);
-		batchSummaries.set(id, item);
-		return item;
-	}
-
 	function showSummary(id, data, settings) {
-		const cached = rememberBatchSummary(id, data);
 		const result = document.getElementById(`fetchandsummarize-result-${id}`);
 		if (!result) return;
-		const sourceLine = cached.source === 'feed' ? settings.i18n.summaryFeed : settings.i18n.summaryArticle;
+		const sourceLine = data.source === 'feed' ? settings.i18n.summaryFeed : settings.i18n.summaryArticle;
 		const source = document.createElement('strong');
 		source.textContent = sourceLine;
 		const summary = document.createElement('span');
-		summary.textContent = `\n\n${cached.summary}`;
+		summary.textContent = `\n\n${data.summary}`;
 		result.replaceChildren(source, summary);
 		result.classList.add('fetchandsummarize-summary');
 	}
@@ -57,6 +43,7 @@
 
 		document.querySelectorAll('[id^="flux_"]').forEach((entry) => {
 			if (entry.querySelector('.fetchandsummarize-button')) return;
+			if (entry.querySelector('.fetchandsummarize-summary')) return;
 			const button = document.createElement('button');
 			button.className = 'btn fetchandsummarize-button';
 			button.type = 'button';
@@ -92,29 +79,8 @@
 			} else {
 				entry.prepend(result);
 			}
-			const cached = batchSummaries.get(button.dataset.entryId);
-			if (cached) showSummary(button.dataset.entryId, cached, settings);
 		});
 	}
-
-	document.addEventListener('freshrss:openArticle', async (event) => {
-		const entry = event.target.closest('[id^="flux_"]');
-		if (!entry) return;
-		const id = entry.id.slice(5);
-		if (cacheLookupsDone.has(id) || cacheLookupsPending.has(id)) return;
-		const settings = config();
-		if (!settings?.cachedUrl) return;
-		cacheLookupsPending.add(id);
-		try {
-			const data = await postJson(settings.cachedUrl, { id, _csrf: window.context.csrf }, settings.i18n.error);
-			cacheLookupsDone.add(id);
-			if (data.cached === true && typeof data.summary === 'string') showSummary(id, data, settings);
-		} catch {
-			// Cache lookup is opportunistic; article opening should not show a failure for a cache miss or stale session.
-		} finally {
-			cacheLookupsPending.delete(id);
-		}
-	});
 
 	document.addEventListener('click', async (event) => {
 		const button = event.target.closest('.fetchandsummarize-button');
@@ -131,15 +97,21 @@
 		button.textContent = settings.i18n.loading;
 		result.setAttribute('role', 'status');
 		result.textContent = settings.i18n.loading;
+		let saved = false;
 		try {
 			const data = await postJson(settings.url, { id, _csrf: window.context.csrf }, settings.i18n.error);
-			showSummary(id, data, settings);
+			if (data.alreadySummarized === true) {
+				result.textContent = data.message;
+			} else {
+				showSummary(id, data, settings);
+			}
+			saved = true;
 		} catch (error) {
 			result.setAttribute('role', 'alert');
 			result.textContent = error instanceof Error ? error.message : settings.i18n.error;
 		} finally {
 			active.delete(id);
-			button.disabled = false;
+			button.disabled = saved;
 			button.textContent = settings.i18n.button;
 		}
 	});

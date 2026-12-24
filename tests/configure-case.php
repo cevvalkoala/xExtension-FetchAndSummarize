@@ -87,49 +87,6 @@ if ($scenario === 'change-provider') {
 
 require_once dirname(__DIR__) . '/extension.php';
 $extension = new FetchAndSummarizeExtension();
-if ($scenario === 'test-cache-clear') {
-	$check = static function (bool $condition, string $message): void {
-		if (!$condition) throw new RuntimeException($message);
-	};
-	$settings = ['provider' => 'openai', 'model' => 'model', 'api_url' => 'https://api.openai.com/v1', 'prompt' => ''];
-	$originalSettings = $GLOBALS['fas_user_conf']->extensions;
-	$extension->cacheSummary('123', 'https://example.com/article', 'feed', $settings, 'cached', 'article');
-	$check($extension->getCachedSummary('123', 'https://example.com/article', 'feed', $settings) === ['summary' => 'cached', 'source' => 'article'], 'fixture cache not populated');
-	$GLOBALS['fas_files']['alice']['other.json'] = 'keep';
-	$GLOBALS['fas_files']['bob']['summaries.json'] = 'other user';
-	$_POST['fas_action'] = 'clear_summary_cache';
-	$extension->handleConfigureAction();
-	$check($extension->getCachedSummary('123', 'https://example.com/article', 'feed', $settings) === null, 'cache not cleared');
-	$check($GLOBALS['fas_files']['alice']['other.json'] === 'keep' && $GLOBALS['fas_files']['bob']['summaries.json'] === 'other user', 'unrelated files changed');
-	$check(!$GLOBALS['fas_user_conf']->saved && $GLOBALS['fas_user_conf']->extensions === $originalSettings, 'settings changed');
-	$check($GLOBALS['fas_notification'] === ['good', 'ext.fetch_and_summarize.configure.cache_cleared'], 'missing success notification');
-	$GLOBALS['fas_notification'] = null;
-	$extension->handleConfigureAction();
-	$check($GLOBALS['fas_notification'] === ['good', 'ext.fetch_and_summarize.configure.cache_cleared'], 'missing idempotent success');
-	foreach (['noop', 'throw'] as $failure) {
-		$GLOBALS['fas_files']['alice']['summaries.json'] = 'keep on failure';
-		$GLOBALS['fas_remove_failure'] = $failure;
-		$extension->handleConfigureAction();
-		$check($GLOBALS['fas_notification'] === ['bad', 'ext.fetch_and_summarize.configure.cache_clear_failed'], 'missing failure notification: ' . $failure);
-		$check($GLOBALS['fas_files']['alice']['summaries.json'] === 'keep on failure', 'file changed on failure');
-	}
-	$GLOBALS['fas_remove_failure'] = '';
-	foreach (['fas_authorized', 'fas_csrf_ok', 'fas_post'] as $blocker) {
-		$GLOBALS[$blocker] = false;
-		$calls = $GLOBALS['fas_remove_calls'];
-		try {
-			$extension->handleConfigureAction();
-			$check($blocker === 'fas_post', 'missing 403: ' . $blocker);
-		} catch (RuntimeException $e) {
-			$check($blocker !== 'fas_post' && $e->getMessage() === 'HTTP 403', 'unexpected error: ' . $blocker);
-		}
-		$check($GLOBALS['fas_remove_calls'] === $calls && $GLOBALS['fas_files']['alice']['summaries.json'] === 'keep on failure', 'blocked request removed cache: ' . $blocker);
-		$GLOBALS[$blocker] = true;
-	}
-	$check(!$GLOBALS['fas_user_conf']->saved && $GLOBALS['fas_user_conf']->extensions === $originalSettings, 'settings changed during failure or blocked request');
-	echo "cache clear fixture passed\n";
-	exit(0);
-}
 $extension->handleConfigureAction();
 echo json_encode([
 	'saved' => $GLOBALS['fas_user_conf']->saved,

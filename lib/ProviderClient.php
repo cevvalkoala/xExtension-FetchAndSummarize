@@ -41,6 +41,7 @@ final class ProviderClient {
 		$items = match ($provider) {
 			'gemini' => $data['models'] ?? [],
 			'ollama' => $data['models'] ?? [],
+			'openwebui' => $data['data'] ?? $data['models'] ?? $data,
 			default => $data['data'] ?? [],
 		};
 		if (!is_array($items)) {
@@ -51,7 +52,11 @@ final class ProviderClient {
 			if (!is_array($item)) {
 				continue;
 			}
-			$name = $provider === 'ollama' ? ($item['name'] ?? null) : ($provider === 'gemini' ? ($item['name'] ?? null) : ($item['id'] ?? null));
+			$name = match ($provider) {
+				'ollama', 'gemini' => $item['name'] ?? null,
+				'openwebui' => $item['id'] ?? $item['name'] ?? null,
+				default => $item['id'] ?? null,
+			};
 			if (!is_string($name)) {
 				continue;
 			}
@@ -84,8 +89,8 @@ final class ProviderClient {
 			throw new \InvalidArgumentException('API base URLs must not contain credentials, queries, or fragments.');
 		}
 		$scheme = strtolower($parts['scheme']);
-		if ($scheme !== 'https' && !($provider === 'ollama' && $scheme === 'http')) {
-			throw new \InvalidArgumentException('Use HTTPS for this provider; HTTP is permitted only for Ollama.');
+		if ($scheme !== 'https' && !(in_array($provider, ['openwebui', 'ollama'], true) && $scheme === 'http')) {
+			throw new \InvalidArgumentException('Use HTTPS for this provider; HTTP is permitted only for Open WebUI and Ollama.');
 		}
 		$host = strtolower($parts['host']);
 		if (str_ends_with($host, '.') || preg_match('/[^\x21-\x7e]/', $host)) {
@@ -176,6 +181,14 @@ final class ProviderClient {
 					'max_tokens' => self::MAX_OUTPUT_TOKENS,
 					'temperature' => 0.2,
 				]];
+			case 'openwebui':
+				$headers['Authorization'] = 'Bearer ' . $key;
+				return [self::endpoint($base, '/chat/completions'), $headers, [
+					'model' => $model,
+					'messages' => [['role' => 'system', 'content' => $policy], ['role' => 'user', 'content' => $prompt], ['role' => 'user', 'content' => $article]],
+					'max_tokens' => self::MAX_OUTPUT_TOKENS,
+					'temperature' => 0.2,
+				]];
 			case 'anthropic':
 				$headers['x-api-key'] = $key;
 				$headers['anthropic-version'] = '2023-06-01';
@@ -210,6 +223,7 @@ final class ProviderClient {
 		switch ($provider) {
 			case 'openai':
 			case 'openrouter':
+			case 'openwebui':
 				$headers['Authorization'] = 'Bearer ' . $key;
 				if ($provider === 'openrouter') {
 					$headers['HTTP-Referer'] = 'https://freshrss.org/';

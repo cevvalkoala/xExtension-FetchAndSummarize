@@ -200,7 +200,6 @@ global.window = {
 		extensions: {
 			fetch_and_summarize: {
 				url: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=summarize',
-				cachedUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=cached_summary',
 				feedOptionUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=set_feed_auto_summarize',
 				autoSummarizeFeeds: [],
 				modelsUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=models',
@@ -239,18 +238,11 @@ global.document = {
 
 let requests = 0;
 let modelRequests = 0;
-let cacheRequests = 0;
 let feedOptionRequests = 0;
 let feedOptionShouldFail = false;
 let completeFirst;
 const summaryCalls = new Map();
 global.fetch = (url, options) => {
-	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=cached_summary') {
-		cacheRequests++;
-		const body = new URLSearchParams(options.body);
-		assert.equal(body.get('_csrf'), 'csrf-test');
-		return Promise.resolve({ ok: true, json: async () => ({ cached: true, source: 'article', summary: 'Automatically restored summary' }) });
-	}
 	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=set_feed_auto_summarize') {
 		feedOptionRequests++;
 		const body = new URLSearchParams(options.body);
@@ -286,6 +278,7 @@ global.fetch = (url, options) => {
 	if (id === '101') return Promise.resolve({ ok: true, json: async () => ({ source: 'article', summary: 'Cached article summary' }) });
 	if (id === '303') return Promise.resolve({ ok: false, status: 404, json: async () => { throw new SyntaxError('HTML error page'); } });
 	if (id === '404') return Promise.resolve({ ok: true, json: async () => ({ source: 'feed', summary: 'RSS excerpt summary' }) });
+	if (id === '505') return Promise.resolve({ ok: true, json: async () => ({ alreadySummarized: true, message: 'Reload to see the existing summary.' }) });
 	return Promise.resolve({ ok: false, json: async () => ({ error: 'The article target was rejected.' }) });
 };
 
@@ -353,7 +346,7 @@ async function run() {
 	assert.equal(summary.children[0].tagName, 'strong', 'the source label must be bold');
 	assert.equal(summary.children[1].tagName, 'span');
 	assert.equal(summary.children[1].children.length, 0, 'model output must never create HTML nodes');
-	assert.equal(button101.disabled, false);
+	assert.equal(button101.disabled, true, 'a saved summary must not trigger another request');
 
 	await click({ target: button202, preventDefault() {} });
 	const error = document.getElementById('fetchandsummarize-result-202');
@@ -375,15 +368,18 @@ async function run() {
 	entries.push(new Entry('flux_505'));
 	stream.append(entries[4]);
 	bodyHandlers.get('freshrss:load-more')();
-	const beforeCacheLookup = requests;
-	const openArticle = handlers.get('freshrss:openArticle');
-	await openArticle({ target: entries[4] });
-	assert.equal(cacheRequests, 1);
-	assert.equal(requests, beforeCacheLookup, 'opening an article should look up cached summaries without regenerating them');
-	assert.equal(document.getElementById('fetchandsummarize-result-505').textContent, 'Summary source: article fetched from the publisher\'s server.\n\nAutomatically restored summary');
-	assert.equal(document.getElementById('fetchandsummarize-result-505').children[0].tagName, 'strong');
-	await openArticle({ target: entries[4] });
-	assert.equal(cacheRequests, 1, 'cached summary lookup should happen once per opened entry');
+	assert.equal(handlers.has('freshrss:openArticle'), false, 'saved summaries must not require a cache lookup');
+	await click({ target: entries[4].querySelector('.fetchandsummarize-button'), preventDefault() {} });
+	assert.equal(document.getElementById('fetchandsummarize-result-505').textContent, 'Reload to see the existing summary.');
+	assert.equal(entries[4].querySelector('.fetchandsummarize-button').disabled, true);
+	const persistedEntry = new Entry('flux_606');
+	const persistedSummary = new Element('div');
+	persistedSummary.className = 'fetchandsummarize-summary';
+	persistedEntry.articleText.append(persistedSummary);
+	entries.push(persistedEntry);
+	stream.append(persistedEntry);
+	bodyHandlers.get('freshrss:load-more')();
+	assert.equal(persistedEntry.querySelector('.fetchandsummarize-button'), null, 'already summarized articles must not offer another request');
 
 	// Feed auto-summarize option injection tests
 	assert.equal(feedUpdate.children.length, 2, 'feed options section should be injected outside form');
@@ -426,6 +422,7 @@ async function run() {
 	const css = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize.css'), 'utf8');
 	assert.match(css, /@media\s*\(max-width:\s*600px\)/, 'mobile layout rules should be present');
 	assert.match(css, /word-break:\s*break-word/);
+	assert.match(css, /\.fetchandsummarize-result\s*,\s*\.fetchandsummarize-summary\s*\{[^}]*background-color\s*:/s, 'saved and freshly generated summaries should share a visible background');
 	assert.doesNotMatch(css, /\.fetchandsummarize-unread\b/, 'unread toolbar CSS should be removed');
 	const js = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize.js'), 'utf8');
 	assert.doesNotMatch(js, /\.innerHTML\s*=/, 'untrusted summary output must not use innerHTML');

@@ -82,6 +82,25 @@ final class Summarizer {
 		return is_string($stripped) ? $stripped : $html;
 	}
 
+	/** Save against a freshly loaded entry without resetting its feed hash or read/favorite state. */
+	public static function saveSummary(object $entryDao, object $entry, string $summary, string $sourceLabel, int $now): bool {
+		$content = (string)$entry->content(false);
+		if (self::hasPrependedSummary($content)) {
+			return false;
+		}
+		$values = $entry->toArray();
+		$values['content'] = self::formatPrependedSummary($summary, $sourceLabel) . $content;
+		$values['lastModified'] = $now;
+		// FreshRSS 1.28 uses lastUserModified for API synchronization; newer releases also use lastModified.
+		$values['lastUserModified'] = max((int)($values['lastUserModified'] ?? 0), $now);
+		$values['is_read'] = null;
+		$values['is_favorite'] = null;
+		if ($entryDao->updateEntry($values) === false) {
+			throw new \RuntimeException('The summary could not be saved to the article.');
+		}
+		return true;
+	}
+
 	public static function formatPrependedSummary(string $summary, string $sourceLabel): string {
 		$escapedLabel = htmlspecialchars($sourceLabel, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 		$normalized = str_replace(["\r\n", "\r"], "\n", trim($summary));

@@ -23,9 +23,6 @@ final class AjaxActions {
 		if ($action === 'set_feed_auto_summarize') {
 			self::setFeedAutoSummarize($extension);
 		}
-		if ($action === 'cached_summary') {
-			self::cachedSummary($extension);
-		}
 		self::respond(400, ['error' => 'The requested extension action is invalid.']);
 	}
 
@@ -77,39 +74,6 @@ final class AjaxActions {
 		}
 	}
 
-	private static function cachedSummary(\FetchAndSummarizeExtension $extension): never {
-		$id = \Minz_Request::paramString('id', plaintext: true);
-		if (!EntryId::isValid($id)) {
-			self::respond(400, ['error' => 'The article identifier is invalid.']);
-		}
-		$entry = \FreshRSS_Factory::createEntryDao()->searchById($id);
-		if ($entry === null || trim($entry->link()) === '') {
-			self::respond(200, ['cached' => false]);
-		}
-		try {
-			if ($entry->isRead()) {
-				try {
-					$extension->removeCachedSummaries([$id]);
-				} catch (\Throwable $e) {
-					\Minz_Log::warning('FetchAndSummarize stale cache cleanup failed (' . get_class($e) . ').');
-				}
-				self::respond(200, ['cached' => false]);
-			}
-			$provider = $extension->getSetting('provider', 'openai');
-			$settings = Settings::validate(
-				$provider,
-				$extension->getSetting('model'),
-				$extension->getSetting('api_url', Settings::DEFAULT_URLS[$provider] ?? ''),
-				$extension->getSetting('prompt')
-			);
-			$cached = $extension->getCachedSummary($id, $entry->link(), (string)$entry->content(false), $settings);
-			self::respond(200, $cached === null ? ['cached' => false] : $cached + ['cached' => true]);
-		} catch (\Throwable $e) {
-			\Minz_Log::warning('FetchAndSummarize automatic cache lookup failed (' . get_class($e) . ').');
-			self::respond(200, ['cached' => false]);
-		}
-	}
-
 	private static function models(\FetchAndSummarizeExtension $extension): never {
 		try {
 			$provider = \Minz_Request::paramString('provider', plaintext: true);
@@ -146,12 +110,17 @@ final class AjaxActions {
 		if (!EntryId::isValid($id)) {
 			self::respond(400, ['error' => 'The article identifier is invalid.']);
 		}
-		$entry = \FreshRSS_Factory::createEntryDao()->searchById($id);
+		$dao = \FreshRSS_Factory::createEntryDao();
+		$entry = $dao->searchById($id);
 		if ($entry === null || trim($entry->link()) === '') {
 			self::respond(404, ['error' => 'This article is no longer available in your FreshRSS account.']);
 		}
 
 		try {
+			$feedContent = (string)$entry->content(false);
+			if (Summarizer::hasPrependedSummary($feedContent)) {
+				self::respond(200, ['alreadySummarized' => true, 'message' => _t('ext.fetch_and_summarize.already_summarized')]);
+			}
 			$provider = $extension->getSetting('provider', 'openai');
 			$config = Settings::validate(
 				$provider,
@@ -159,35 +128,32 @@ final class AjaxActions {
 				$extension->getSetting('api_url', Settings::DEFAULT_URLS[$provider] ?? ''),
 				$extension->getSetting('prompt')
 			);
-			$feedContent = (string)$entry->content(false);
-			$isRead = $entry->isRead();
-			if ($isRead) {
-				try {
-					$extension->removeCachedSummaries([$id]);
-				} catch (\Throwable $e) {
-					\Minz_Log::warning('FetchAndSummarize stale cache cleanup failed (' . get_class($e) . ').');
-				}
-			} else {
-				try {
-					$cached = $extension->getCachedSummary($id, $entry->link(), $feedContent, $config);
-				} catch (\Throwable $e) {
-					$cached = null;
-					\Minz_Log::warning('FetchAndSummarize summary cache read failed (' . get_class($e) . ').');
-				}
-				if ($cached !== null) {
-					self::respond(200, $cached + ['cached' => true]);
-				}
-			}
 			$config['api_key'] = $extension->getSetting('api_key');
 			$result = Summarizer::summarizeWithConfig($config, $entry->link(), $feedContent);
-			if (!$isRead) {
-				try {
-					$extension->cacheSummary($id, $entry->link(), $feedContent, $config, $result['summary'], $result['source']);
-				} catch (\Throwable $e) {
-					\Minz_Log::warning('FetchAndSummarize summary cache write failed (' . get_class($e) . ').');
-				}
+			$label = _t($result['source'] === 'feed' ? 'ext.fetch_and_summarize.summary_source_feed' : 'ext.fetch_and_summarize.summary_source_article');
+			$saveStatus = $extension->getAutoQueue()->withSummaryWriteLock(static function () use ($dao, $id, $entry, $result, $label): string {
+				$fresh = $dao->searchById($id);
+				if ($fresh === null) return 'missing';
+				if ($fresh->hash() !== $entry->hash() || $fresh->link() !== $entry->link()) return 'changed';
+				return Summarizer::saveSummary($dao, $fresh, $result['summary'], $label, time()) ? 'saved' : 'existing';
+			});
+			if ($saveStatus === 'missing') {
+				self::respond(404, ['error' => 'This article is no longer available in your FreshRSS account.']);
 			}
-			self::respond(200, ['summary' => $result['summary'], 'source' => $result['source'], 'cached' => false]);
+			if ($saveStatus === 'changed') {
+				self::respond(409, ['error' => 'The article changed while it was being summarized. Reload it and try again.']);
+			}
+			if ($saveStatus === 'existing') {
+				self::respond(200, ['alreadySummarized' => true, 'message' => _t('ext.fetch_and_summarize.already_summarized')]);
+			}
+			try {
+				if (function_exists('invalidateHttpCache')) {
+					invalidateHttpCache();
+				}
+			} catch (\Throwable $e) {
+				\Minz_Log::warning('FetchAndSummarize HTTP cache invalidation failed (' . get_class($e) . ').');
+			}
+			self::respond(200, $result);
 		} catch (\InvalidArgumentException $e) {
 			self::respond(400, ['error' => $e->getMessage()]);
 		} catch (\Throwable $e) {

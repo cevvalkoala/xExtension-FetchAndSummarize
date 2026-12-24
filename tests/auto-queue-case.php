@@ -167,6 +167,21 @@ $lock3 = $q->acquireWorkerLock();
 $check(is_resource($lock3), 'worker lock should be reacquirable after release');
 $q->releaseWorkerLock($lock3);
 
+// Summary writes are serialized separately from enqueueing, and exceptions release the lock.
+$q->withSummaryWriteLock(static function () use ($tempDir, $q, $check): void {
+	$otherHandle = fopen($tempDir . DIRECTORY_SEPARATOR . AutoQueue::SUMMARY_WRITE_LOCK_FILE, 'c+');
+	$check(!flock($otherHandle, LOCK_EX | LOCK_NB), 'summary write lock must exclude other writers');
+	fclose($otherHandle);
+	$check($q->enqueue(10, 'lock-test', 1000), 'summary write lock must not block queue operations');
+});
+$q->remove(10, 'lock-test');
+try {
+	$q->withSummaryWriteLock(static function (): void { throw new RuntimeException('test'); });
+} catch (RuntimeException $e) {
+	$check($e->getMessage() === 'test', 'lock callback error must propagate');
+}
+$check($q->withSummaryWriteLock(static fn (): bool => true), 'summary write lock must be released on error');
+
 // 3. Summarizer HTML format & strip helpers
 $formatted = Summarizer::formatPrependedSummary("<script>alert(1)</script>\n\nLine 2\nLine 3", 'Source <b>label</b>');
 $check(!str_contains($formatted, '<script>'), 'raw script tag must be escaped');
@@ -283,6 +298,7 @@ $check(!str_contains((string)$update['content'], '<img src=x'), 'XSS payload mus
 $check(str_contains((string)$update['content'], '&lt;img src=x onerror=alert(1)&gt;'), 'escaped XSS text must be present');
 $check(str_contains((string)$update['content'], '<p>Body &amp; more</p>'), 'original body must follow summary');
 $check($update['lastModified'] === $now, 'lastModified must be bumped');
+$check($update['lastUserModified'] === $now, 'lastUserModified must be bumped for FreshRSS 1.28 synchronization');
 
 // Warning must never include exception message / URL
 foreach (Minz_Log::$warnings as $w) {

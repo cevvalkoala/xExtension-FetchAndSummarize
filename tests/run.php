@@ -250,31 +250,6 @@ $test('FreshRSS configuration is saved atomically and keeps provider keys scoped
 	}
 });
 
-$test('summaries are cached without cap and removed when entries are read or pruned', static function () use ($assert): void {
-	$pipes = [];
-	$process = proc_open([PHP_BINARY, __DIR__ . '/cache-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-	if (!is_resource($process)) throw new RuntimeException('could not start summary cache case');
-	fclose($pipes[0]);
-	$output = stream_get_contents($pipes[1]);
-	$error = stream_get_contents($pipes[2]);
-	fclose($pipes[1]);
-	fclose($pipes[2]);
-	$status = proc_close($process);
-	$assert($status === 0, 'summary cache child failed: ' . $error);
-	$data = json_decode($output, true);
-	$assert(is_array($data) && $data['initialMiss'] === null && $data['configMiss'] === null && $data['sourceMiss'] === null);
-	$assert($data['hit'] === ['summary' => 'cached result', 'source' => 'article']);
-	$assert($data['feedHit'] === ['summary' => 'feed result', 'source' => 'feed']);
-	$assert(count($data['files']) === 1);
-	$assert($data['cacheEntryCount'] === 261 && $data['cacheBytes'] > 3_000_000, 'byte cap should be removed');
-	$assert($data['countUncappedEntryCount'] === 320, 'entry count cap should be removed');
-	$assert($data['keptAfterUnreadHook'] === true && $data['removedAfterReadHook'] === true && $data['otherKeptAfterReadHook'] === true);
-	$assert($data['deletedWhenEmpty'] === true, 'empty summaries.json should be deleted');
-	$assert($data['pruneDaoFailurePreserved'] === true, 'DAO failures must not wipe cache');
-	$assert($data['pruneRemaining'] === ['30'], 'maintenance prune should keep only unread existing entries');
-	$assert(!str_contains(json_encode($data['files'], JSON_THROW_ON_ERROR), 'must-not-be-cached'));
-});
-
 $test('auto-summarize queue, hooks, and worker enforce safety and limits', static function () use ($assert): void {
 	$pipes = [];
 	$process = proc_open([PHP_BINARY, __DIR__ . '/auto-queue-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
@@ -288,24 +263,13 @@ $test('auto-summarize queue, hooks, and worker enforce safety and limits', stati
 	$assert($status === 0 && trim($output) === 'auto queue fixture passed', 'auto queue child failed: ' . $error . $output);
 });
 
-$test('summary cache clearing is scoped and guarded', static function () use ($assert): void {
-	$pipes = [];
-	$process = proc_open([PHP_BINARY, __DIR__ . '/configure-case.php', 'test-cache-clear'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-	if (!is_resource($process)) throw new RuntimeException('could not start cache clear case');
-	fclose($pipes[0]);
-	$output = stream_get_contents($pipes[1]);
-	$error = stream_get_contents($pipes[2]);
-	fclose($pipes[1]);
-	fclose($pipes[2]);
-	$status = proc_close($process);
-	$assert($status === 0 && trim($output) === 'cache clear fixture passed', 'cache clear child failed: ' . $error);
-});
-
 $test('settings reject invalid providers, models, and API URL schemes', static function () use ($assert, $throws): void {
 	$throws(static fn () => Settings::validate('unknown', 'model', 'https://api.example', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'bad model', 'https://api.openai.com/v1', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', 'http://api.example', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('ollama', 'model', 'http://user:pass@localhost:11435', ''), InvalidArgumentException::class);
+	$assert(Settings::validate('openwebui', 'model', 'http://open-webui.internal:3000/api/', '')['api_url'] === 'http://open-webui.internal:3000/api');
+	$throws(static fn () => Settings::validate('openai', 'model', 'http://open-webui.internal:3000/api', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', 'https://api.example/?token=secret', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', Settings::DEFAULT_URLS['openai'], str_repeat('x', 4001)), InvalidArgumentException::class);
 	$assert(Settings::validateAutoSummarizeLimit('') === 10);
@@ -328,6 +292,7 @@ $providerCases = [
 	'anthropic' => ['model' => 'claude-test', 'endpoint' => '/v1/messages', 'headers' => 'x-api-key', 'body' => ['content' => [['type' => 'text', 'text' => 'Anthropic summary']]]],
 	'gemini' => ['model' => 'gemini-test', 'endpoint' => '/v1beta/models/gemini-test:generateContent', 'headers' => 'x-goog-api-key', 'body' => ['candidates' => [['content' => ['parts' => [['text' => 'Gemini summary']]]]]]],
 	'openrouter' => ['model' => 'vendor/model', 'endpoint' => '/v1/chat/completions', 'headers' => 'Authorization', 'body' => ['choices' => [['message' => ['content' => 'OpenRouter summary']]]]],
+	'openwebui' => ['model' => 'llama3.2', 'endpoint' => '/api/chat/completions', 'headers' => 'Authorization', 'body' => ['choices' => [['message' => ['content' => 'Open WebUI summary']]]]],
 	'ollama' => ['model' => 'local-model', 'endpoint' => '/api/chat', 'headers' => null, 'body' => ['message' => ['content' => 'Ollama summary']]],
 ];
 foreach ($providerCases as $provider => $case) {
@@ -343,8 +308,12 @@ foreach ($providerCases as $provider => $case) {
 		$assert($captured['timeout'] === 180 && $captured['connect'] === 8);
 		$assert(str_ends_with($captured['url'], $case['endpoint']));
 		$assert(!str_contains($captured['url'], 'top-secret'));
-		if ($case['headers'] !== null) $assert(isset($captured['headers'][$case['headers']]));
+		if ($case['headers'] !== null) {
+			$expectedHeader = $case['headers'] === 'Authorization' ? 'Bearer top-secret' : 'top-secret';
+			$assert(($captured['headers'][$case['headers']] ?? null) === $expectedHeader);
+		}
 		$payload = $captured['payload'];
+		if ($provider !== 'gemini') $assert(($payload['model'] ?? null) === $case['model']);
 		$assert(($payload['stream'] ?? true) === ($provider === 'ollama' ? false : true));
 		$outputLimit = match ($provider) {
 			'gemini' => $payload['generationConfig']['maxOutputTokens'],
@@ -398,6 +367,7 @@ $modelListCases = [
 	'anthropic' => ['endpoint' => '/v1/models?limit=1000', 'header' => 'x-api-key', 'json' => ['data' => [['id' => 'claude-alpha']]]],
 	'gemini' => ['endpoint' => '/v1beta/models', 'header' => 'x-goog-api-key', 'json' => ['models' => [['name' => 'models/gemini-alpha', 'supportedGenerationMethods' => ['generateContent']], ['name' => 'models/embedding-only', 'supportedGenerationMethods' => ['embedContent']]]]],
 	'openrouter' => ['endpoint' => '/v1/models', 'header' => 'Authorization', 'json' => ['data' => [['id' => 'vendor/model-alpha']]]],
+	'openwebui' => ['endpoint' => '/api/models', 'header' => 'Authorization', 'json' => ['data' => [['id' => 'local/chat-model'], ['id' => 'local/embedding-model']]]],
 	'ollama' => ['endpoint' => '/api/tags', 'header' => null, 'json' => ['models' => [['name' => 'llama-alpha:latest']]]],
 ];
 foreach ($modelListCases as $provider => $case) {
@@ -415,11 +385,20 @@ foreach ($modelListCases as $provider => $case) {
 		$assert(str_ends_with($captured['url'], $case['endpoint']));
 		$assert($captured['timeout'] === 30 && $captured['connect'] === 8);
 		$assert(!str_contains($captured['url'], 'model-list-key'));
-		if ($case['header'] !== null) $assert(isset($captured['headers'][$case['header']]));
+		if ($case['header'] !== null) {
+			$expectedHeader = $case['header'] === 'Authorization' ? 'Bearer model-list-key' : 'model-list-key';
+			$assert(($captured['headers'][$case['header']] ?? null) === $expectedHeader);
+		}
 		$assert(count($models) > 0);
 		if ($provider === 'gemini') $assert($models === ['gemini-alpha']);
 	});
 }
+
+$test('Open WebUI model listing accepts its native top-level array response', static function () use ($assert): void {
+	$client = new ProviderClient(null, static fn (): array => ['status' => 200, 'body' => '[{"id":"webui-model","name":"Display name"},{"name":"named-model"}]']);
+	$models = $client->listModels(['provider' => 'openwebui', 'api_url' => Settings::DEFAULT_URLS['openwebui'], 'api_key' => 'model-list-key']);
+	$assert($models === ['named-model', 'webui-model']);
+});
 
 $test('missing provider key prevents any provider request', static function () use ($throws): void {
 	$called = false;
@@ -469,8 +448,6 @@ $test('core extension AJAX actions reject missing auth, CSRF, POST, and invalid 
 		'feed-option-zero-feed' => ['feed-option-zero-feed', 400],
 		'feed-option-invalid-enabled' => ['feed-option-invalid-enabled', 400],
 		'feed-option-missing-feed' => ['feed-option-missing-feed', 404],
-		'cache-wrong-method' => ['cache-get', 405],
-		'cache-bad-csrf' => ['cache-bad-csrf', 403],
 	];
 	foreach ($cases as $name => [$scenario, $expectedStatus]) {
 		$command = [PHP_BINARY, __DIR__ . '/ajax-case.php', $scenario];
@@ -513,68 +490,66 @@ $test('feed auto-summarize option endpoint enables and disables feeds cleanly', 
 	}
 });
 
-$test('read entries bypass and purge summary cache on lookup and summarize', static function () use ($assert): void {
-	foreach (['cache-read' => 200, 'summarize-read' => 422] as $scenario => $expectedStatus) {
-		$pipes = [];
-		$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', $scenario], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-		if (!is_resource($process)) throw new RuntimeException('could not start read cache case');
-		fclose($pipes[0]);
-		$output = stream_get_contents($pipes[1]);
-		$error = stream_get_contents($pipes[2]);
-		fclose($pipes[1]);
-		fclose($pipes[2]);
-		$status = proc_close($process);
-		$assert($status === 0, $scenario . ' child failed: ' . $error);
-		[$jsonPart, $rest] = explode("\n__META__", $output, 2);
-		[$metaPart, $httpPart] = explode("\n__HTTP__", $rest, 2);
-		$meta = json_decode($metaPart, true);
-		$assert((int)$httpPart === $expectedStatus, $scenario . ' unexpected HTTP status: ' . $httpPart);
-		$assert($meta['removedIds'] === ['12345678901234567890'], $scenario . ' should purge stale cache');
-		$assert($meta['cacheReadCalled'] === false && $meta['cacheWriteCalled'] === false, $scenario . ' must not use or persist cache for read entry');
-		if ($scenario === 'cache-read') {
-			$assert(json_decode($jsonPart, true) === ['cached' => false]);
+$test('manual summaries persist for read and unread entries and handle concurrent changes', static function () use ($assert): void {
+	$socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
+	if ($socket === false) throw new RuntimeException('could not reserve test port');
+	$address = stream_socket_get_name($socket, false);
+	fclose($socket);
+	$serverPipes = [];
+	$server = proc_open([PHP_BINARY, '-S', $address, __DIR__ . '/ajax-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $serverPipes, __DIR__);
+	if (!is_resource($server)) throw new RuntimeException('could not start test provider');
+	fclose($serverPipes[0]);
+	$previousUrl = getenv('FAS_TEST_PROVIDER_URL');
+	putenv('FAS_TEST_PROVIDER_URL=http://' . $address);
+	try {
+		$ready = false;
+		for ($i = 0; $i < 100; $i++) {
+			$probe = @stream_socket_client('tcp://' . $address, $errno, $error, 0.1);
+			if ($probe !== false) { fclose($probe); $ready = true; break; }
+			usleep(20000);
 		}
+		$assert($ready, 'test provider did not start');
+		foreach (['persist-read' => 200, 'persist-unread' => 200, 'persist-already' => 200, 'persist-concurrent' => 200, 'persist-changed' => 409, 'persist-deleted' => 404, 'persist-save-failure' => 422] as $scenario => $expectedStatus) {
+			$pipes = [];
+			$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', $scenario], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+			if (!is_resource($process)) throw new RuntimeException('could not start manual summary case');
+			fclose($pipes[0]);
+			$output = stream_get_contents($pipes[1]);
+			$error = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			$status = proc_close($process);
+			$assert($status === 0, $scenario . ' child failed: ' . $error);
+			[$jsonPart, $rest] = explode("\n__META__", $output, 2);
+			[$metaPart, $httpPart] = explode("\n__HTTP__", $rest, 2);
+			$data = json_decode($jsonPart, true);
+			$meta = json_decode($metaPart, true);
+			$assert((int)$httpPart === $expectedStatus, $scenario . ' unexpected response: ' . $output . $error);
+			if (in_array($scenario, ['persist-read', 'persist-unread'], true)) {
+				$assert($data['source'] === 'feed' && $data['summary'] === '<script>alert(1)</script> saved summary');
+				$assert($meta['update']['is_read'] === null && $meta['update']['is_favorite'] === null && $meta['update']['hash'] === 'feed-hash');
+				$assert(str_contains($meta['update']['content'], '&lt;script&gt;alert(1)&lt;/script&gt;') && str_contains($meta['update']['content'], '<p>Original feed content</p>'));
+				$assert($meta['invalidated'] === true && $meta['update']['lastModified'] > 0 && $meta['update']['lastUserModified'] === $meta['update']['lastModified']);
+			} elseif ($scenario === 'persist-already' || $scenario === 'persist-concurrent') {
+				$assert($data['alreadySummarized'] === true && $meta['update'] === null && $meta['invalidated'] === false);
+				if ($scenario === 'persist-already') $assert($meta['lookups'] === 1);
+			} else {
+				$assert(isset($data['error']) && $meta['invalidated'] === false);
+			}
+		}
+	} finally {
+		$previousUrl === false ? putenv('FAS_TEST_PROVIDER_URL') : putenv('FAS_TEST_PROVIDER_URL=' . $previousUrl);
+		proc_terminate($server);
+		fclose($serverPipes[1]);
+		fclose($serverPipes[2]);
+		proc_close($server);
 	}
-});
-
-$test('automatic cached-summary lookup never generates on a cache miss', static function () use ($assert): void {
-	$pipes = [];
-	$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'cache-valid'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-	if (!is_resource($process)) throw new RuntimeException('could not start cached summary lookup case');
-	fclose($pipes[0]);
-	$output = stream_get_contents($pipes[1]);
-	$error = stream_get_contents($pipes[2]);
-	fclose($pipes[1]);
-	fclose($pipes[2]);
-	$status = proc_close($process);
-	$assert($status === 0, 'cached summary lookup child failed: ' . $error);
-	$parts = explode("\n__HTTP__", $output, 2);
-	$data = json_decode($parts[0] ?? '', true);
-	$assert($data === ['cached' => false]);
-	$assert(isset($parts[1]) && (int)$parts[1] === 200);
-});
-
-$test('automatic cache lookup reports a miss without generating a summary', static function () use ($assert): void {
-	$pipes = [];
-	$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'cache-valid'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-	if (!is_resource($process)) throw new RuntimeException('could not start automatic cache case');
-	fclose($pipes[0]);
-	$output = stream_get_contents($pipes[1]);
-	$error = stream_get_contents($pipes[2]);
-	fclose($pipes[1]);
-	fclose($pipes[2]);
-	$status = proc_close($process);
-	$assert($status === 0, 'automatic cache child failed: ' . $error);
-	$parts = explode("\n__HTTP__", $output, 2);
-	$data = json_decode($parts[0] ?? '', true);
-	$assert($data === ['cached' => false]);
-	$assert(isset($parts[1]) && (int)$parts[1] === 200);
 });
 
 $test('metadata and runtime have no parser vendor bundle', static function () use ($assert): void {
 	$root = dirname(__DIR__);
 	$metadata = json_decode((string)file_get_contents($root . '/metadata.json'), true, 512, JSON_THROW_ON_ERROR);
-	$assert($metadata['entrypoint'] === 'FetchAndSummarize' && $metadata['type'] === 'user' && $metadata['version'] === '2.1.0' && $metadata['license'] === 'CC0-1.0');
+	$assert($metadata['entrypoint'] === 'FetchAndSummarize' && $metadata['type'] === 'user' && $metadata['version'] === '2.2.0' && $metadata['license'] === 'CC0-1.0');
 	$extension = (string)file_get_contents($root . '/extension.php');
 	$ajax = (string)file_get_contents($root . '/lib/AjaxActions.php');
 	$assert(str_contains($extension, "'c' => 'extension', 'a' => 'configure'"));
@@ -583,7 +558,7 @@ $test('metadata and runtime have no parser vendor bundle', static function () us
 	$assert(str_contains($extension, "'fas_action' => 'summarize'"));
 	$assert(str_contains($extension, "'fas_action' => 'models'"));
 	$assert(str_contains($extension, "'fas_action' => 'set_feed_auto_summarize'"));
-	$assert(str_contains($extension, "'fas_action' => 'cached_summary'"));
+	$assert(!str_contains($extension, 'cached_summary') && !str_contains($ajax, 'cached_summary'));
 	$assert(!str_contains($extension, 'unread_ids'));
 	$assert(!str_contains($ajax, 'unread_ids'));
 	$assert(str_contains($ajax, "if (\$action === 'models')"));

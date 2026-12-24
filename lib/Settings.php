@@ -14,6 +14,7 @@ final class Settings {
 		'anthropic' => 'https://api.anthropic.com',
 		'gemini' => 'https://generativelanguage.googleapis.com',
 		'openrouter' => 'https://openrouter.ai/api/v1',
+		'openwebui' => 'http://127.0.0.1:3000/api',
 		'ollama' => 'http://127.0.0.1:11435',
 	];
 

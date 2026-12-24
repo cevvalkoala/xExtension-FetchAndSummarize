@@ -1,6 +1,12 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI === 'cli-server') {
+	header('Content-Type: application/json');
+	echo json_encode(['message' => ['content' => '<script>alert(1)</script> saved summary'], 'done_reason' => 'stop']);
+	return;
+}
+
 final class FreshRSS_TestUserConfiguration {
 	public array $extensions = [
 		'FetchAndSummarize' => [
@@ -22,10 +28,10 @@ final class FreshRSS_Context {
 }
 final class FreshRSS_Auth {
 	public static function hasAccess(): bool { return ($GLOBALS['fas_case'] ?? '') !== 'unauthorized'; }
-	public static function isCsrfOk(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['bad-csrf', 'models-bad-csrf', 'feed-option-bad-csrf', 'cache-bad-csrf'], true); }
+	public static function isCsrfOk(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['bad-csrf', 'models-bad-csrf', 'feed-option-bad-csrf'], true); }
 }
 final class Minz_Request {
-	public static function isPost(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['get', 'models-get', 'feed-option-get', 'cache-get'], true); }
+	public static function isPost(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['get', 'models-get', 'feed-option-get'], true); }
 	public static function paramString(string $name, bool $plaintext = false): string {
 		$case = $GLOBALS['fas_case'] ?? '';
 		if ($name === 'id') return $case === 'invalid-id' ? '1/not-an-id' : '12345678901234567890';
@@ -51,20 +57,32 @@ final class Minz_Request {
 	}
 }
 final class FreshRSS_TestEntry {
-	public function __construct(private bool $read, private string $link = 'http://127.0.0.1/blocked', private string $content = '<p>body</p>') {}
+	public function __construct(private bool $read, private string $link = 'http://127.0.0.1/blocked', private string $content = '<p>body</p>', private string $hash = 'feed-hash') {}
 	public function isRead(): bool { return $this->read; }
 	public function link(): string { return $this->link; }
 	public function content(bool $raw = false): string { return $this->content; }
+	public function hash(): string { return $this->hash; }
+	public function toArray(): array { return ['content' => $this->content, 'hash' => $this->hash, 'is_read' => $this->read, 'is_favorite' => true]; }
 }
 final class FreshRSS_Factory {
 	public static function createEntryDao(): object {
 		return new class {
 			public function searchById(string $id): ?object {
 				$case = $GLOBALS['fas_case'] ?? '';
-				if ($case === 'cache-read' || $case === 'summarize-read') {
-					return new FreshRSS_TestEntry(true, 'http://127.0.0.1/blocked', '');
+				if (str_starts_with($case, 'persist-')) {
+					$GLOBALS['fas_lookups']++;
+					$second = $GLOBALS['fas_lookups'] > 1;
+					if ($second && $case === 'persist-deleted') return null;
+					$content = ($case === 'persist-already' || ($second && $case === 'persist-concurrent'))
+						? '<div class="fetchandsummarize-summary"><p>Existing</p></div><hr class="fetchandsummarize-separator" /><p>body</p>'
+						: '<p>Original feed content</p>';
+					return new FreshRSS_TestEntry($case === 'persist-read', 'http://127.0.0.1/blocked', $content, $second && $case === 'persist-changed' ? 'changed-hash' : 'feed-hash');
 				}
 				return null;
+			}
+			public function updateEntry(array $values): bool {
+				$GLOBALS['fas_update'] = $values;
+				return ($GLOBALS['fas_case'] ?? '') !== 'persist-save-failure';
 			}
 		};
 	}
@@ -80,43 +98,46 @@ final class FreshRSS_Factory {
 	}
 }
 final class Minz_Log { public static function warning(string $message): void {} }
+function _t(string $key): string { return $key; }
+function invalidateHttpCache(): void { $GLOBALS['fas_invalidated'] = true; }
 final class FetchAndSummarizeExtension {
-	/** @var list<string> */
-	public static array $removedIds = [];
-	public static bool $cacheWriteCalled = false;
-	public static bool $cacheReadCalled = false;
 	public function getName(): string { return 'FetchAndSummarize'; }
+	public function getAutoQueue(): object {
+		return new class {
+			public function withSummaryWriteLock(callable $callback): mixed { return $callback(); }
+		};
+	}
 	public function getSetting(string $key, string $default = ''): string {
+		if (str_starts_with($GLOBALS['fas_case'] ?? '', 'persist-')) {
+			return match ($key) {
+				'provider' => 'ollama',
+				'model' => 'test-model',
+				'api_url' => (string)getenv('FAS_TEST_PROVIDER_URL'),
+				default => $default,
+			};
+		}
 		return match ($key) {
 			'provider' => 'openai',
 			'model' => 'gpt-4o-mini',
 			'api_url' => 'https://api.openai.com/v1',
-			'api_key' => ($GLOBALS['fas_case'] ?? '') === 'summarize-read' ? 'test-key' : '',
+			'api_key' => '',
 			default => $default,
 		};
-	}
-	public function getCachedSummary(string $entryId, string $link, string $feedContent, array $settings): ?array {
-		self::$cacheReadCalled = true;
-		return ['summary' => 'stale summary', 'source' => 'article'];
-	}
-	public function cacheSummary(string $entryId, string $link, string $feedContent, array $settings, string $summary, string $source): void {
-		self::$cacheWriteCalled = true;
-	}
-	/** @param list<string> $entryIds */
-	public function removeCachedSummaries(array $entryIds): void {
-		self::$removedIds = array_merge(self::$removedIds, $entryIds);
 	}
 }
 
 require_once dirname(__DIR__) . '/lib/bootstrap.php';
 FreshRSS_Context::$conf = new FreshRSS_TestUserConfiguration();
 $GLOBALS['fas_case'] = $argv[1] ?? '';
+$GLOBALS['fas_lookups'] = 0;
+$GLOBALS['fas_update'] = null;
+$GLOBALS['fas_invalidated'] = false;
 register_shutdown_function(static function (): void {
-	if (in_array($GLOBALS['fas_case'] ?? '', ['cache-read', 'summarize-read'], true)) {
+	if (str_starts_with($GLOBALS['fas_case'] ?? '', 'persist-')) {
 		echo "\n__META__" . json_encode([
-			'removedIds' => FetchAndSummarizeExtension::$removedIds,
-			'cacheReadCalled' => FetchAndSummarizeExtension::$cacheReadCalled,
-			'cacheWriteCalled' => FetchAndSummarizeExtension::$cacheWriteCalled,
+			'update' => $GLOBALS['fas_update'],
+			'lookups' => $GLOBALS['fas_lookups'],
+			'invalidated' => $GLOBALS['fas_invalidated'],
 		], JSON_THROW_ON_ERROR);
 	}
 	echo "\n__HTTP__" . http_response_code();
@@ -126,5 +147,5 @@ $action = str_starts_with($case, 'models-')
 	? 'models'
 	: (str_starts_with($case, 'feed-option-')
 		? 'set_feed_auto_summarize'
-		: (str_starts_with($case, 'cache-') ? 'cached_summary' : 'summarize'));
+		: 'summarize');
 FetchAndSummarize\AjaxActions::dispatch(new FetchAndSummarizeExtension(), $action);

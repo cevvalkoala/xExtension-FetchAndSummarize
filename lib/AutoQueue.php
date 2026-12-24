@@ -7,6 +7,7 @@ final class AutoQueue {
 	public const QUEUE_FILE = 'auto_queue.json';
 	public const QUEUE_LOCK_FILE = 'auto_queue.lock';
 	public const WORKER_LOCK_FILE = 'auto_worker.lock';
+	public const SUMMARY_WRITE_LOCK_FILE = 'summary_write.lock';
 	public const MISSING_GRACE_SECONDS = 300;
 	public const MAX_ATTEMPTS = 3;
 
@@ -133,14 +134,32 @@ final class AutoQueue {
 	 * @return T
 	 */
 	private function withQueueLock(callable $callback): mixed {
+		return $this->withLock(self::QUEUE_LOCK_FILE, $callback);
+	}
+
+	/**
+	 * @template T
+	 * @param callable():T $callback
+	 * @return T
+	 */
+	public function withSummaryWriteLock(callable $callback): mixed {
+		return $this->withLock(self::SUMMARY_WRITE_LOCK_FILE, $callback);
+	}
+
+	/**
+	 * @template T
+	 * @param callable():T $callback
+	 * @return T
+	 */
+	private function withLock(string $filename, callable $callback): mixed {
 		$this->ensureDirectory();
-		$handle = @fopen($this->path(self::QUEUE_LOCK_FILE), 'c+');
+		$handle = @fopen($this->path($filename), 'c+');
 		if (!is_resource($handle)) {
-			throw new \RuntimeException('Could not open auto-summarize queue lock file.');
+			throw new \RuntimeException('Could not open extension lock file.');
 		}
 		try {
 			if (!flock($handle, LOCK_EX)) {
-				throw new \RuntimeException('Could not lock auto-summarize queue.');
+				throw new \RuntimeException('Could not acquire extension lock.');
 			}
 			return $callback();
 		} finally {

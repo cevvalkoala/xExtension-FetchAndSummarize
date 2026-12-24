@@ -127,27 +127,15 @@ final class QueueWorker {
 				}
 				try {
 					$result = $summarizer($extension, $link, $feedContent);
-					$fresh = $entryDao->searchByGuid($feedId, $guid);
-					if ($fresh !== null) {
-						$freshContent = (string)$fresh->content(false);
-						if (!$fresh->isRead() && !Summarizer::hasPrependedSummary($freshContent)) {
-							$block = Summarizer::formatPrependedSummary(
-								$result['summary'],
-								$labelForSource($result['source'])
-							);
-							// Edit the array, not the entry: FreshRSS_Entry::_content() resets the feed hash, which would make
-							// the next refresh treat the article as changed and overwrite the summary.
-							$values = $fresh->toArray();
-							$values['content'] = $block . $freshContent;
-							$values['lastModified'] = $clock();
-							$values['is_read'] = null;
-							$values['is_favorite'] = null;
-							if ($entryDao->updateEntry($values) === false) {
-								throw new \RuntimeException('The summarized entry could not be saved.');
-							}
-							$stats['summarized']++;
+					$saved = $queue->withSummaryWriteLock(static function () use ($entryDao, $feedId, $guid, $entry, $result, $labelForSource, $clock): bool {
+						$fresh = $entryDao->searchByGuid($feedId, $guid);
+						if ($fresh === null || $fresh->isRead()) return false;
+						if ($fresh->hash() !== $entry->hash() || $fresh->link() !== $entry->link()) {
+							throw new \RuntimeException('The article changed while it was being summarized.');
 						}
-					}
+						return Summarizer::saveSummary($entryDao, $fresh, $result['summary'], $labelForSource($result['source']), $clock());
+					});
+					if ($saved) $stats['summarized']++;
 					$queue->remove($feedId, $guid);
 					if ($progress !== null) {
 						$progress('Finished article ' . $stats['processed'] . '.');
