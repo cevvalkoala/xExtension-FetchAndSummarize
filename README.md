@@ -201,6 +201,9 @@ By default, at most 10 new articles per feed are queued each time feeds are refr
 **An article never got its automatic summary**
 Articles you have already read are skipped. After three failed attempts, the worker gives up on an article. Look for `FetchAndSummarize` in the FreshRSS logs, and use the F&S button for that article.
 
+**A summary is empty or cut off**
+The provider may have blocked the request or run out of output tokens, including tokens used for reasoning. The extension reports known blocks and output-limit failures instead of saving a response it knows is incomplete. Try a shorter custom prompt or another model. The output limit is 4,096 tokens per request, which can increase provider costs compared with earlier versions. Some providers do not report why an answer stopped, so incomplete responses are still possible. Previously cached manual summaries are unchanged; the settings page can clear the manual summary cache if needed.
+
 **My phone app shows the article without the summary**
 The app probably downloaded the article before the summary was ready. Some apps don't download an article twice.
 

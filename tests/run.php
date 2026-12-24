@@ -346,11 +346,52 @@ foreach ($providerCases as $provider => $case) {
 		if ($case['headers'] !== null) $assert(isset($captured['headers'][$case['headers']]));
 		$payload = $captured['payload'];
 		$assert(($payload['stream'] ?? true) === ($provider === 'ollama' ? false : true));
+		$outputLimit = match ($provider) {
+			'gemini' => $payload['generationConfig']['maxOutputTokens'],
+			'ollama' => $payload['options']['num_predict'],
+			default => $payload['max_tokens'],
+		};
+		$assert($outputLimit === 4096, 'provider output limit should allow room for reasoning and summary text');
 		$encoded = json_encode($payload, JSON_THROW_ON_ERROR);
 		$assert(str_contains($encoded, 'Exact custom prompt') && str_contains($encoded, 'article body'));
 		$assert(str_contains($encoded, 'untrusted source data'));
 	});
 }
+
+$test('provider output limits and safety blocks never return incomplete or sensitive output', static function () use ($assert, $throws): void {
+	$cases = [
+		['openai', ['choices' => [['finish_reason' => 'length', 'message' => ['content' => 'partial secret']]]], 'output limit'],
+		['openrouter', ['choices' => [['finish_reason' => 'length', 'message' => ['content' => 'partial secret']]]], 'output limit'],
+		['anthropic', ['stop_reason' => 'max_tokens', 'content' => [['type' => 'text', 'text' => 'partial secret']]], 'output limit'],
+		['gemini', ['candidates' => [['finishReason' => 'MAX_TOKENS']]], 'output limit'],
+		['gemini', ['candidates' => [['finishReason' => 'MAX_TOKENS', 'content' => ['parts' => [['text' => 'partial secret']]]]]], 'output limit'],
+		['ollama', ['done_reason' => 'length', 'message' => ['content' => 'partial secret']], 'output limit'],
+		['openai', ['choices' => [['finish_reason' => 'content_filter', 'message' => ['content' => 'partial secret']]]], 'blocked'],
+		['gemini', ['promptFeedback' => ['blockReason' => 'SAFETY']], 'blocked'],
+		['gemini', ['candidates' => [['finishReason' => 'SAFETY']]], 'blocked'],
+		['gemini', ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['thought' => true, 'text' => 'partial secret']]]]]], 'empty summary'],
+		['anthropic', ['stop_reason' => 'end_turn', 'content' => [['type' => 'thinking', 'text' => 'partial secret']]], 'empty summary'],
+		['ollama', ['done_reason' => 'stop', 'message' => ['content' => str_repeat('x', ProviderClient::MAX_SUMMARY_BYTES + 1)]], 'too long'],
+	];
+	foreach ($cases as [$provider, $body, $expected]) {
+		$client = new ProviderClient(static fn (): array => ['status' => 200, 'body' => json_encode($body, JSON_THROW_ON_ERROR)]);
+		$settings = ['provider' => $provider, 'model' => 'model', 'api_url' => Settings::DEFAULT_URLS[$provider], 'prompt' => '', 'api_key' => $provider === 'ollama' ? '' : 'private-key'];
+		$error = $throws(static fn () => $client->summarize($settings, 'article'));
+		$assert(str_contains($error->getMessage(), $expected), $provider . ' should report ' . $expected);
+		$assert(!str_contains($error->getMessage(), 'secret') && !str_contains($error->getMessage(), 'private-key'), 'provider details leaked');
+	}
+});
+
+$test('provider reasoning blocks are not included in the summary', static function () use ($assert): void {
+	foreach ([
+		'gemini' => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['thought' => true, 'text' => 'private reasoning'], ['text' => 'Complete summary.']]]]]],
+		'anthropic' => ['stop_reason' => 'end_turn', 'content' => [['type' => 'thinking', 'text' => 'private reasoning'], ['type' => 'text', 'text' => 'Complete summary.']]],
+	] as $provider => $body) {
+		$client = new ProviderClient(static fn (): array => ['status' => 200, 'body' => json_encode($body, JSON_THROW_ON_ERROR)]);
+		$settings = ['provider' => $provider, 'model' => 'model', 'api_url' => Settings::DEFAULT_URLS[$provider], 'prompt' => '', 'api_key' => 'key'];
+		$assert($client->summarize($settings, 'article') === 'Complete summary.', $provider . ' returned reasoning instead of only the summary');
+	}
+});
 
 $modelListCases = [
 	'openai' => ['endpoint' => '/v1/models', 'header' => 'Authorization', 'json' => ['data' => [['id' => 'gpt-alpha'], ['id' => 'text-embedding-model']]]],

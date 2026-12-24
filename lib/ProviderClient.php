@@ -7,6 +7,7 @@ final class ProviderClient {
 	public const MAX_RESPONSE_BYTES = 1_000_000;
 	public const MAX_SUMMARY_BYTES = 12_000;
 	public const HTTP_TIMEOUT = 180;
+	private const MAX_OUTPUT_TOKENS = 4096;
 	/** @var \Closure(string,array<string,string>,string,int,int):array{status:int,body:string} */
 	private \Closure $requester;
 	/** @var \Closure(string,array<string,string>,int,int):array{status:int,body:string} */
@@ -129,13 +130,26 @@ final class ProviderClient {
 		if (!is_array($data)) {
 			throw new \RuntimeException('The AI provider returned an unreadable response. Check the configured model and provider.');
 		}
+		$finishReason = match ($provider) {
+			'gemini' => $data['candidates'][0]['finishReason'] ?? null,
+			'anthropic' => $data['stop_reason'] ?? null,
+			'ollama' => $data['done_reason'] ?? null,
+			default => $data['choices'][0]['finish_reason'] ?? null,
+		};
+		if (in_array($finishReason, ['length', 'max_tokens', 'MAX_TOKENS'], true)) {
+			throw new \RuntimeException('The AI provider reached its output limit before completing the summary. Try a shorter prompt or a different model.');
+		}
+		if (in_array($finishReason, ['content_filter', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'], true)
+			|| in_array($data['promptFeedback']['blockReason'] ?? null, ['SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT'], true)) {
+			throw new \RuntimeException('The AI provider blocked this request or response. Check the provider\'s safety settings or try a different model.');
+		}
 		$text = $this->responseText($provider, $data);
 		$text = trim($text);
 		if ($text === '') {
 			throw new \RuntimeException('The AI provider returned an empty summary. Check the configured model and provider.');
 		}
 		if (strlen($text) > self::MAX_SUMMARY_BYTES) {
-			$text = self::truncateUtf8($text, self::MAX_SUMMARY_BYTES);
+			throw new \RuntimeException('The AI provider returned a summary that is too long to save. Try a shorter prompt or a different model.');
 		}
 		return $text;
 	}
@@ -149,7 +163,7 @@ final class ProviderClient {
 				return [self::endpoint($base, '/chat/completions'), $headers, [
 					'model' => $model,
 					'messages' => [['role' => 'system', 'content' => $policy], ['role' => 'user', 'content' => $prompt], ['role' => 'user', 'content' => $article]],
-					'max_tokens' => 1200,
+					'max_tokens' => self::MAX_OUTPUT_TOKENS,
 					'temperature' => 0.2,
 				]];
 			case 'openrouter':
@@ -159,7 +173,7 @@ final class ProviderClient {
 				return [self::endpoint($base, '/chat/completions'), $headers, [
 					'model' => $model,
 					'messages' => [['role' => 'system', 'content' => $policy], ['role' => 'user', 'content' => $prompt], ['role' => 'user', 'content' => $article]],
-					'max_tokens' => 1200,
+					'max_tokens' => self::MAX_OUTPUT_TOKENS,
 					'temperature' => 0.2,
 				]];
 			case 'anthropic':
@@ -169,21 +183,21 @@ final class ProviderClient {
 					'model' => $model,
 					'system' => $policy,
 					'messages' => [['role' => 'user', 'content' => [['type' => 'text', 'text' => $prompt], ['type' => 'text', 'text' => $article]]]],
-					'max_tokens' => 1200,
+					'max_tokens' => self::MAX_OUTPUT_TOKENS,
 				]];
 			case 'gemini':
 				$headers['x-goog-api-key'] = $key;
 				return [self::endpoint($base, '/v1beta/models/' . rawurlencode($model) . ':generateContent'), $headers, [
 					'systemInstruction' => ['parts' => [['text' => $policy]]],
 					'contents' => [['role' => 'user', 'parts' => [['text' => $prompt], ['text' => $article]]]],
-					'generationConfig' => ['maxOutputTokens' => 1200, 'temperature' => 0.2],
+					'generationConfig' => ['maxOutputTokens' => self::MAX_OUTPUT_TOKENS, 'temperature' => 0.2],
 				]];
 			case 'ollama':
 				return [self::endpoint($base, '/api/chat'), $headers, [
 					'model' => $model,
 					'stream' => false,
 					'messages' => [['role' => 'system', 'content' => $policy], ['role' => 'user', 'content' => $prompt], ['role' => 'user', 'content' => $article]],
-				'options' => ['num_predict' => 1200, 'temperature' => 0.2],
+					'options' => ['num_predict' => self::MAX_OUTPUT_TOKENS, 'temperature' => 0.2],
 				]];
 			default:
 				throw new \RuntimeException('The configured AI provider is not supported.');
@@ -223,14 +237,14 @@ final class ProviderClient {
 			if (!is_array($blocks)) {
 				return '';
 			}
-			return implode("\n", array_map(static fn ($block): string => is_array($block) && is_string($block['text'] ?? null) ? $block['text'] : '', $blocks));
+			return implode("\n", array_map(static fn ($block): string => is_array($block) && ($block['type'] ?? null) === 'text' && is_string($block['text'] ?? null) ? $block['text'] : '', $blocks));
 		}
 		if ($provider === 'gemini') {
 			$parts = $data['candidates'][0]['content']['parts'] ?? null;
 			if (!is_array($parts)) {
 				return '';
 			}
-			return implode("\n", array_map(static fn ($part): string => is_array($part) && is_string($part['text'] ?? null) ? $part['text'] : '', $parts));
+			return implode("\n", array_map(static fn ($part): string => is_array($part) && ($part['thought'] ?? false) !== true && is_string($part['text'] ?? null) ? $part['text'] : '', $parts));
 		}
 		if ($provider === 'ollama') {
 			return is_string($data['message']['content'] ?? null) ? $data['message']['content'] : '';
@@ -338,11 +352,4 @@ final class ProviderClient {
 		return rtrim($base, '/') . $suffix;
 	}
 
-	private static function truncateUtf8(string $text, int $bytes): string {
-		$text = substr($text, 0, $bytes);
-		while ($text !== '' && preg_match('//u', $text) !== 1) {
-			$text = substr($text, 0, -1);
-		}
-		return $text;
-	}
 }
