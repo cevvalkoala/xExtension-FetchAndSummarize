@@ -17,6 +17,7 @@ final class FreshRSS_Feed {
 }
 
 final class FreshRSS_Entry {
+	private string $hash = 'feed-hash';
 	public function __construct(
 		private int $feedId,
 		private string $guid,
@@ -30,12 +31,13 @@ final class FreshRSS_Entry {
 	public function guid(): string { return $this->guid; }
 	public function link(): string { return $this->link; }
 	public function content(bool $raw = false): string { return $this->content; }
-	public function _content(string $content): void { $this->content = $content; }
+	// Like FreshRSS, changing the content through the setter invalidates the stored feed hash.
+	public function _content(string $content): void { $this->hash = ''; $this->content = $content; }
+	public function hash(): string { return $this->hash === '' ? md5($this->content) : $this->hash; }
 	public function isRead(): bool { return $this->read; }
 	public function _isRead(bool $read): void { $this->read = $read; }
 	public function isFavorite(): bool { return $this->favorite; }
 	public function lastModified(): int { return $this->lastModified; }
-	public function _lastModified(int $ts): void { $this->lastModified = $ts; }
 	/** @return array<string,mixed> */
 	public function toArray(): array {
 		return [
@@ -46,6 +48,7 @@ final class FreshRSS_Entry {
 			'is_read' => $this->read ? 1 : 0,
 			'is_favorite' => $this->favorite ? 1 : 0,
 			'lastModified' => $this->lastModified,
+			'hash' => $this->hash(),
 		];
 	}
 }
@@ -81,6 +84,7 @@ final class FakeEntryDao {
 	public array $updates = [];
 	/** @var callable|null */
 	public $onLookup = null;
+	public bool $failUpdates = false;
 
 	public function put(FreshRSS_Entry $entry): void {
 		$this->entries[$entry->feedId() . "\0" . $entry->guid()] = $entry;
@@ -95,6 +99,9 @@ final class FakeEntryDao {
 
 	/** @param array<string,mixed> $values */
 	public function updateEntry(array $values): bool {
+		if ($this->failUpdates) {
+			return false;
+		}
 		$this->updates[] = $values;
 		$key = $values['id_feed'] . "\0" . $values['guid'];
 		if (!isset($this->entries[$key])) {
@@ -102,7 +109,6 @@ final class FakeEntryDao {
 		}
 		$entry = $this->entries[$key];
 		$entry->_content((string)$values['content']);
-		$entry->_lastModified((int)$values['lastModified']);
 		return true;
 	}
 }
@@ -263,6 +269,7 @@ $check($stats1['retried'] === 1, 'flaky-item must be retried on attempt 1');
 $check(count($dao->updates) === 1, 'updateEntry should be called once');
 $update = $dao->updates[0];
 $check($update['is_read'] === null && $update['is_favorite'] === null, 'updateEntry must pass null for is_read and is_favorite');
+$check($update['hash'] === 'feed-hash', 'the feed hash must be preserved, or the next refresh overwrites the summary');
 $check(!str_contains((string)$update['content'], '<img src=x'), 'XSS payload must be escaped in stored content');
 $check(str_contains((string)$update['content'], '&lt;img src=x onerror=alert(1)&gt;'), 'escaped XSS text must be present');
 $check(str_contains((string)$update['content'], '<p>Body &amp; more</p>'), 'original body must follow summary');
@@ -321,5 +328,10 @@ $timeStats = QueueWorker::run(
 	$clock
 );
 $check($timeStats['processed'] === 1 && array_column($wq->snapshot(), 'guid') === ['time-1'], 'maxSeconds must stop before next item once elapsed');
+
+// 9. A failed database write is retried instead of silently losing the summary
+$dao->failUpdates = true;
+$saveStats = QueueWorker::run($ext, $dao, $wq, 0, 0, static fn (): array => ['summary' => 'ok', 'source' => 'article'], null, static fn (): int => $now);
+$check($saveStats['summarized'] === 0 && $saveStats['retried'] === 1 && $wq->snapshot()[0]['attempts'] === 1, 'failed save must be retried');
 
 echo "auto queue fixture passed\n";

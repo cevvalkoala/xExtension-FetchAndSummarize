@@ -7,7 +7,7 @@ if (PHP_SAPI !== 'cli') {
 	exit("This script can only be run from the command line.\n");
 }
 
-$options = getopt('', ['user:', 'freshrss-path::', 'max-items::', 'max-seconds::']);
+$options = getopt('', ['user:', 'freshrss-path:', 'max-items:', 'max-seconds:']);
 $user = is_string($options['user'] ?? null) ? trim($options['user']) : '';
 if ($user === '') {
 	fwrite(STDERR, "Usage: php process-queue.php --user=<username> [--freshrss-path=<dir>] [--max-items=<n>] [--max-seconds=<n>]\n");
@@ -19,14 +19,10 @@ $freshrssPath = is_string($options['freshrss-path'] ?? null) && trim($options['f
 	: dirname(__DIR__, 3);
 
 $parseNonNegativeInt = static function (mixed $raw, string $name): int {
-	if ($raw === null || $raw === false || $raw === '') {
+	if ($raw === null) {
 		return 0;
 	}
-	if (!is_string($raw) || !preg_match('/^\d+$/D', trim($raw))) {
-		fwrite(STDERR, "Invalid --{$name} value; expected a non-negative integer.\n");
-		exit(1);
-	}
-	$value = filter_var(trim($raw), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+	$value = is_string($raw) && preg_match('/^\d+$/D', $raw) ? filter_var($raw, FILTER_VALIDATE_INT) : false;
 	if ($value === false) {
 		fwrite(STDERR, "Invalid --{$name} value; expected a non-negative integer.\n");
 		exit(1);
@@ -37,59 +33,46 @@ $parseNonNegativeInt = static function (mixed $raw, string $name): int {
 $maxItems = $parseNonNegativeInt($options['max-items'] ?? null, 'max-items');
 $maxSeconds = $parseNonNegativeInt($options['max-seconds'] ?? null, 'max-seconds');
 
-$libRss = $freshrssPath . DIRECTORY_SEPARATOR . 'lib' . DIRECTORY_SEPARATOR . 'lib_rss.php';
-if (!is_file($libRss)) {
-	fwrite(STDERR, "Could not locate FreshRSS bootstrap file (lib/lib_rss.php).\n");
+$freshrssCli = $freshrssPath . '/cli/_cli.php';
+if (!is_file($freshrssCli)) {
+	fwrite(STDERR, "FreshRSS was not found in {$freshrssPath}. Add --freshrss-path=<dir> with the folder that contains FreshRSS's constants.php.\n");
 	exit(1);
 }
 
-require_once $libRss;
-require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'lib' . DIRECTORY_SEPARATOR . 'bootstrap.php';
+// FreshRSS's own CLI bootstrap: constants, autoloader, system configuration, extensions, and translations.
+require $freshrssCli;
+cliInitUser($user);
+Minz_Translate::reset(FreshRSS_Context::userConf()->language);
 
-if (class_exists('Minz_ExtensionManager') && method_exists('Minz_ExtensionManager', 'init')) {
-	Minz_ExtensionManager::init();
-}
-
-FreshRSS_Context::initUser($user);
-if (method_exists('FreshRSS_Context', 'hasUserConf') && !FreshRSS_Context::hasUserConf()) {
-	fwrite(STDERR, "Could not initialize FreshRSS user context.\n");
+if (!Minz_ExtensionManager::isExtensionEnabled('FetchAndSummarize')) {
+	fwrite(STDERR, "The FetchAndSummarize extension is not enabled for this user. Enable it in FreshRSS under Settings > Extensions.\n");
 	exit(1);
 }
-
-$userConf = FreshRSS_Context::userConf();
-if (class_exists('Minz_Translate') && method_exists('Minz_Translate', 'init') && is_string($userConf->language ?? null) && $userConf->language !== '') {
-	Minz_Translate::init($userConf->language);
-}
-$enabledExtensions = $userConf->extensions_enabled;
-if (!is_array($enabledExtensions) || empty($enabledExtensions['FetchAndSummarize'])) {
-	exit(0);
-}
-
 $extension = Minz_ExtensionManager::findExtension('FetchAndSummarize');
 if (!$extension instanceof FetchAndSummarizeExtension) {
-	Minz_ExtensionManager::enableByList($enabledExtensions);
-	$extension = Minz_ExtensionManager::findExtension('FetchAndSummarize');
-}
-if (!$extension instanceof FetchAndSummarizeExtension) {
-	fwrite(STDERR, "Could not load FetchAndSummarize extension.\n");
+	fwrite(STDERR, "The FetchAndSummarize extension could not be loaded.\n");
 	exit(1);
 }
 
-$entryDao = FreshRSS_Factory::createEntryDao();
 $stats = FetchAndSummarize\QueueWorker::run(
 	$extension,
-	$entryDao,
+	FreshRSS_Factory::createEntryDao(),
 	$extension->getAutoQueue(),
 	$maxItems,
 	$maxSeconds
 );
 
 if ($stats['locked']) {
+	echo "Another worker is already running for this user; nothing to do.\n";
 	exit(0);
 }
 if ($stats['invalid_config']) {
 	fwrite(STDERR, "FetchAndSummarize provider settings are missing or invalid; queue left untouched.\n");
 	exit(1);
+}
+if ($stats['summarized'] > 0) {
+	// Otherwise browsers may keep receiving "304 Not Modified" pages without the new summaries.
+	invalidateHttpCache($user);
 }
 
 echo sprintf(

@@ -192,14 +192,12 @@ final class ArticleFetcher {
 			$options[CURLOPT_RESOLVE] = [$parts['host'] . ':' . $parts['port'] . ':' . implode(',', $resolve)];
 		}
 		if (!curl_setopt_array($handle, $options)) {
-			curl_close($handle);
 			throw new \RuntimeException('The article connection could not be safely configured.');
 		}
 		$ok = curl_exec($handle);
 		$code = curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 		$primary = (string)curl_getinfo($handle, CURLINFO_PRIMARY_IP);
 		$error = curl_errno($handle);
-		curl_close($handle);
 		if ($ok === false || $error !== 0) {
 			throw new \RuntimeException('The article could not be fetched within the allowed limits.');
 		}

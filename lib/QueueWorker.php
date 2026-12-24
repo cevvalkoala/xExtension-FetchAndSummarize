@@ -124,12 +124,16 @@ final class QueueWorker {
 								$result['summary'],
 								$labelForSource($result['source'])
 							);
-							$fresh->_content($block . $freshContent);
-							$fresh->_lastModified($clock());
+							// Edit the array, not the entry: FreshRSS_Entry::_content() resets the feed hash, which would make
+							// the next refresh treat the article as changed and overwrite the summary.
 							$values = $fresh->toArray();
+							$values['content'] = $block . $freshContent;
+							$values['lastModified'] = $clock();
 							$values['is_read'] = null;
 							$values['is_favorite'] = null;
-							$entryDao->updateEntry($values);
+							if ($entryDao->updateEntry($values) === false) {
+								throw new \RuntimeException('The summarized entry could not be saved.');
+							}
 							$stats['summarized']++;
 						}
 					}

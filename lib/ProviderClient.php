@@ -279,13 +279,11 @@ final class ProviderClient {
 			},
 		];
 		if (!curl_setopt_array($handle, $options)) {
-			curl_close($handle);
 			throw new \RuntimeException('The AI provider request could not be safely configured.');
 		}
 		$ok = curl_exec($handle);
 		$status = (int)curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 		$error = curl_errno($handle);
-		curl_close($handle);
 		if ($ok === false || $error !== 0) {
 			throw new \RuntimeException('The AI provider request failed or timed out. No automatic retry was made.');
 		}
@@ -325,13 +323,11 @@ final class ProviderClient {
 			},
 		];
 		if (!curl_setopt_array($handle, $options)) {
-			curl_close($handle);
 			throw new \RuntimeException('The provider model-list request could not be safely configured.');
 		}
 		$ok = curl_exec($handle);
 		$status = (int)curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 		$error = curl_errno($handle);
-		curl_close($handle);
 		if ($ok === false || $error !== 0) {
 			throw new \RuntimeException('The provider model-list request failed or timed out.');
 		}

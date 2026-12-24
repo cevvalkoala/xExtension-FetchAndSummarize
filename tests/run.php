@@ -8,6 +8,7 @@ use FetchAndSummarize\ArticleFetcher;
 use FetchAndSummarize\EntryId;
 use FetchAndSummarize\ProviderClient;
 use FetchAndSummarize\Settings;
+use FetchAndSummarize\Summarizer;
 
 $passed = 0;
 $failed = 0;
@@ -141,6 +142,22 @@ $test('full-page extraction preserves page text and strips scripts', static func
 	$assert(str_contains($text, 'Useful story') && str_contains($text, 'second paragraph'));
 	$assert(str_contains($text, 'News') && str_contains($text, 'Noise navigation'));
 	$assert(!str_contains($text, 'doNotInclude'));
+});
+
+$test('HTML-encoded FreshRSS links are decoded before fetching', static function () use ($assert): void {
+	$requested = '';
+	$fetcher = new ArticleFetcher(
+		static fn (): array => ['8.8.8.8'],
+		static function (string $url, array $addresses) use (&$requested): array {
+			$requested = $url;
+			return ['status' => 200, 'headers' => ['content-type' => 'text/html'], 'body' => '<p>article text</p>', 'primary_ip' => $addresses[0]];
+		}
+	);
+	$client = new ProviderClient(static fn (): array => ['status' => 200, 'body' => '{"message":{"content":"ok"}}']);
+	$config = ['provider' => 'ollama', 'model' => 'm', 'api_url' => Settings::DEFAULT_URLS['ollama'], 'prompt' => '', 'api_key' => ''];
+	$result = Summarizer::summarizeWithConfig($config, 'https://news.example/story?id=1&amp;page=2', '', $fetcher, null, $client);
+	$assert($requested === 'https://news.example/story?id=1&page=2', 'fetched ' . $requested);
+	$assert($result === ['summary' => 'ok', 'source' => 'article']);
 });
 
 $test('empty extraction is rejected', static function () use ($throws): void {
@@ -530,7 +547,7 @@ $test('metadata and runtime have no parser vendor bundle', static function () us
 	$assert(!str_contains($ajax, 'unread_ids'));
 	$assert(str_contains($ajax, "if (\$action === 'models')"));
 	$assert(str_contains($ajax, "if (\$action === 'set_feed_auto_summarize')"));
-	$assert(is_file($root . '/cli/process-queue.php'));
+	$assert(str_contains((string)file_get_contents($root . '/cli/process-queue.php'), "'/cli/_cli.php'"), 'the worker must use the FreshRSS CLI bootstrap');
 	$assert(!is_dir($root . '/vendor') && !is_file($root . '/THIRD-PARTY-NOTICES.md'));
 });
 

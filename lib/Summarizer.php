@@ -50,7 +50,8 @@ final class Summarizer {
 		$client ??= new ProviderClient();
 		$feedExcerpt = false;
 		try {
-			$page = $fetcher->fetch($link);
+			// FreshRSS stores entry links HTML-encoded (for example, "&amp;" between query parameters).
+			$page = $fetcher->fetch(htmlspecialchars_decode($link, ENT_QUOTES));
 			$text = $extractor->extract($page['html']);
 		} catch (\RuntimeException $fetchError) {
 			try {
