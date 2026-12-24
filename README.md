@@ -149,7 +149,7 @@ Only articles that arrive **from now on** are summarized. For older ones, use th
 **Regular server:**
 
 ```sh
-sudo git -C /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize pull
+sudo -u www-data git -C /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize pull
 ```
 
 **Docker**, from the folder where you ran `git clone`:
