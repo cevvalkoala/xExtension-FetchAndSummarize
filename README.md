@@ -25,7 +25,7 @@ There are two parts. **Part 1** gives you the F&S button. **Part 2** is only nee
 First, find out how your FreshRSS runs, and follow the matching instructions:
 
 - **Docker:** you started FreshRSS with `docker run` or `docker compose`.
-- **Regular server:** FreshRSS is a folder on your server, often `/var/www/FreshRSS`.
+- **Regular server:** FreshRSS is a folder on your server, often `/var/www/freshrss/public`.
 
 Type the commands in a terminal on the computer that runs FreshRSS.
 
@@ -33,21 +33,22 @@ Type the commands in a terminal on the computer that runs FreshRSS.
 
 #### Step 1. Copy the files
 
-**Regular server.** If your FreshRSS is not in `/var/www/FreshRSS`, change the path in the first line:
+**Regular server.** If your FreshRSS extensions are not in `/var/www/freshrss/public`, change the path in the first line:
 
 ```sh
-cd /var/www/FreshRSS/extensions
+cd /var/www/freshrss/public/extensions
 sudo git clone https://github.com/cevvalkoala/xExtension-FetchAndSummarize
+sudo chown -R www-data:www-data xExtension-FetchAndSummarize
 ```
 
 **Docker.** If your container is not called `freshrss`, change the name in the last line. `docker ps` lists your containers; the name is in the last column.
 
 ```sh
 git clone https://github.com/cevvalkoala/xExtension-FetchAndSummarize
-docker cp xExtension-FetchAndSummarize freshrss:/var/www/FreshRSS/extensions/
+docker cp xExtension-FetchAndSummarize freshrss:/var/www/freshrss/public/extensions/
 ```
 
-If `/var/www/FreshRSS/extensions` is not stored in a Docker volume, repeat the `docker cp` command whenever you recreate the container.
+If `/var/www/freshrss/public/extensions` is not stored in a Docker volume, repeat the `docker cp` command whenever you recreate the container.
 
 <details>
 <summary>I don't have <code>git</code></summary>
@@ -57,7 +58,7 @@ On the GitHub page of this project, choose **Code → Download ZIP** and unzip i
 </details>
 
 When you are done, this file should exist:
-`FreshRSS/extensions/xExtension-FetchAndSummarize/metadata.json`
+`freshrss/public/extensions/xExtension-FetchAndSummarize/metadata.json`
 
 #### Step 2. Turn it on
 
@@ -92,20 +93,22 @@ Replace `alice` with **the name you use to log in to FreshRSS**.
 **Regular server:**
 
 ```sh
-sudo -u www-data php /var/www/FreshRSS/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice
+sudo -u www-data php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice
 ```
 
 **Docker:**
 
 ```sh
-docker exec --user www-data freshrss php /var/www/FreshRSS/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice
+docker exec --user www-data freshrss php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice
 ```
 
-You should see a line like this. Zeros are fine, because nothing is waiting yet:
+The worker reports when it starts and while it processes articles. It prints a final line like this when it finishes. Zeros are fine, because nothing is waiting yet:
 
 ```text
 processed=0 summarized=0 removed=0 retried=0 kept_missing=0
 ```
+
+Fetching an article and waiting for the AI provider can take several minutes per article. Without a limit, the worker processes the entire queue, so a large backlog can take much longer. To test just one article, add `--max-items=1` to the command. `--max-seconds` is checked between articles; it does not interrupt a request already in progress.
 
 If you see something else, check [Troubleshooting](#troubleshooting) before you continue.
 
@@ -124,13 +127,13 @@ If it asks for an editor, choose `nano`. Go to the end of the file and add **one
 **Regular server:**
 
 ```cron
-* * * * * sudo -u www-data php /var/www/FreshRSS/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice >/dev/null 2>&1
+* * * * * sudo -u www-data php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice >/dev/null 2>&1
 ```
 
 **Docker** (add this on the host, not inside the container):
 
 ```cron
-* * * * * docker exec --user www-data freshrss php /var/www/FreshRSS/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice >/dev/null 2>&1
+* * * * * docker exec --user www-data freshrss php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice >/dev/null 2>&1
 ```
 
 In `nano`, save with **Ctrl+O**, **Enter**, and exit with **Ctrl+X**.
@@ -152,14 +155,14 @@ Only articles that arrive **from now on** are summarized. For older ones, use th
 **Regular server:**
 
 ```sh
-sudo git -C /var/www/FreshRSS/extensions/xExtension-FetchAndSummarize pull
+sudo git -C /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize pull
 ```
 
 **Docker**, from the folder where you ran `git clone`:
 
 ```sh
 git -C xExtension-FetchAndSummarize pull
-docker cp xExtension-FetchAndSummarize freshrss:/var/www/FreshRSS/extensions/
+docker cp xExtension-FetchAndSummarize freshrss:/var/www/freshrss/public/extensions/
 ```
 
 Your settings are stored elsewhere and are kept.
@@ -167,6 +170,9 @@ Your settings are stored elsewhere and are kept.
 **Coming from version 1.x?** The **F&S Unread** button is gone. Automatic summaries (Part 2) replace it.
 
 ## Troubleshooting
+
+**The worker appears to hang**
+The worker may be fetching an article or waiting for the AI provider. Older versions print nothing until the whole queue is processed. Test one item with `sudo -u www-data php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=alice --max-items=1`. A single item can take several minutes. If it still does not finish, check FreshRSS logs and connectivity to the configured provider. Pressing Ctrl+C interrupts the run; an unfinished article can be attempted again later and may incur another provider charge.
 
 **`cron: invalid option -- '-'`**
 A line with five stars was typed into the terminal. Put it in the file opened by `sudo crontab -e` instead.

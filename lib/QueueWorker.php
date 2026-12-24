@@ -8,6 +8,7 @@ final class QueueWorker {
 	 * @param callable(\FetchAndSummarizeExtension,string,string):array{summary:string,source:'article'|'feed'}|null $summarizer
 	 * @param callable(string):string|null $labelForSource
 	 * @param callable():int|null $clock
+	 * @param callable(string):void|null $progress Receives status messages without article URLs or contents.
 	 * @return array{locked:bool,invalid_config:bool,processed:int,summarized:int,removed:int,retried:int,kept_missing:int}
 	 */
 	public static function run(
@@ -18,7 +19,8 @@ final class QueueWorker {
 		int $maxSeconds = 0,
 		?callable $summarizer = null,
 		?callable $labelForSource = null,
-		?callable $clock = null
+		?callable $clock = null,
+		?callable $progress = null
 	): array {
 		$stats = [
 			'locked' => false,
@@ -69,7 +71,13 @@ final class QueueWorker {
 				return $stats;
 			}
 
+			if ($progress !== null) {
+				$progress('Checking the queue...');
+			}
 			$items = $queue->snapshot();
+			if ($progress !== null) {
+				$progress('Queued items at start: ' . count($items) . '.');
+			}
 			if ($items === []) {
 				return $stats;
 			}
@@ -114,6 +122,9 @@ final class QueueWorker {
 				}
 
 				$stats['processed']++;
+				if ($progress !== null) {
+					$progress('Processing article ' . $stats['processed'] . ' (fetching and requesting a summary; this may take several minutes)...');
+				}
 				try {
 					$result = $summarizer($extension, $link, $feedContent);
 					$fresh = $entryDao->searchByGuid($feedId, $guid);
@@ -138,6 +149,9 @@ final class QueueWorker {
 						}
 					}
 					$queue->remove($feedId, $guid);
+					if ($progress !== null) {
+						$progress('Finished article ' . $stats['processed'] . '.');
+					}
 				} catch (\Throwable $e) {
 					self::logWarning('FetchAndSummarize auto-summarize worker failed (' . get_class($e) . ').');
 					$nextAttempts = $item['attempts'] + 1;
@@ -147,6 +161,9 @@ final class QueueWorker {
 					} else {
 						$queue->updateItem($feedId, $guid, $nextAttempts);
 						$stats['retried']++;
+					}
+					if ($progress !== null) {
+						$progress('Article ' . $stats['processed'] . ' failed; ' . ($nextAttempts >= AutoQueue::MAX_ATTEMPTS ? 'retry limit reached.' : 'it will be retried on a later run.'));
 					}
 				}
 			}

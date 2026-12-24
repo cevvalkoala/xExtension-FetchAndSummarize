@@ -242,13 +242,17 @@ $dao->put(new FreshRSS_Entry(10, 'xss-item', 'https://news.example/x', '<p>Body 
 $dao->put(new FreshRSS_Entry(10, 'read-midflight', 'https://news.example/m', '<p>Mid</p>', false));
 $dao->put(new FreshRSS_Entry(10, 'flaky-item', 'https://news.example/f', '<p>Flake</p>', false));
 
+$progressMessages = [];
 $stats1 = QueueWorker::run(
 	$ext,
 	$dao,
 	$wq,
 	0,
 	0,
-	static function (FetchAndSummarizeExtension $e, string $link, string $content) use ($dao): array {
+	static function (FetchAndSummarizeExtension $e, string $link, string $content) use ($dao, &$progressMessages): array {
+		if (!str_starts_with((string)end($progressMessages), 'Processing article ')) {
+			throw new RuntimeException('Progress must be reported before the provider request.');
+		}
 		if (str_ends_with($link, '/f')) {
 			throw new RuntimeException('secret https://internal.example/key=xyz');
 		}
@@ -260,9 +264,14 @@ $stats1 = QueueWorker::run(
 		return ['summary' => '<img src=x onerror=alert(1)> Summary text', 'source' => 'article'];
 	},
 	static fn (string $source): string => $source === 'feed' ? 'Feed source' : 'Article source',
-	static fn (): int => $now
+	static fn (): int => $now,
+	static function (string $message) use (&$progressMessages): void { $progressMessages[] = $message; }
 );
 
+$check($progressMessages[0] === 'Checking the queue...' && $progressMessages[1] === 'Queued items at start: 8.', 'queue check and size should be reported');
+$check(count(array_filter($progressMessages, static fn (string $message): bool => str_starts_with($message, 'Processing article '))) === 3, 'each attempted article must report progress');
+$check(str_contains(end($progressMessages), 'will be retried'), 'failure should report retry status');
+$check(!str_contains(implode(' ', $progressMessages), 'internal.example'), 'progress must not expose exception details');
 $check($stats1['summarized'] === 1, 'only xss-item should be written');
 $check($stats1['kept_missing'] === 1, 'missing-recent must stay in queue during grace window');
 $check($stats1['retried'] === 1, 'flaky-item must be retried on attempt 1');

@@ -40,7 +40,9 @@ if (!is_file($freshrssCli)) {
 }
 
 // FreshRSS's own CLI bootstrap: constants, autoloader, system configuration, extensions, and translations.
+fwrite(STDERR, "Starting FetchAndSummarize worker; loading FreshRSS...\n");
 require $freshrssCli;
+fwrite(STDERR, "Loading FreshRSS user and extensions...\n");
 cliInitUser($user);
 Minz_Translate::reset(FreshRSS_Context::userConf()->language);
 
@@ -54,12 +56,16 @@ if (!$extension instanceof FetchAndSummarizeExtension) {
 	exit(1);
 }
 
+fwrite(STDERR, "FreshRSS loaded; opening the article database and queue...\n");
 $stats = FetchAndSummarize\QueueWorker::run(
 	$extension,
 	FreshRSS_Factory::createEntryDao(),
 	$extension->getAutoQueue(),
 	$maxItems,
-	$maxSeconds
+	$maxSeconds,
+	progress: static function (string $message): void {
+		fwrite(STDERR, $message . "\n");
+	}
 );
 
 if ($stats['locked']) {
