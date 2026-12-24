@@ -2,7 +2,7 @@
 	"name": "FetchAndSummarize",
 	"author": "CevvalKoala",
 	"description": "Fetch article text and create an inline AI summary",
-	"version": "2.0.0",
+	"version": "2.1.0",
 	"license": "CC0-1.0",
 	"entrypoint": "FetchAndSummarize",
 	"type": "user"
