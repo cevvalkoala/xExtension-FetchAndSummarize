@@ -2,28 +2,18 @@
 	'use strict';
 
 	const active = new Set();
-	const activeFeedJobs = new Set();
 	const batchSummaries = new Map();
 	const cacheLookupsPending = new Set();
 	const cacheLookupsDone = new Set();
-	const MAX_BATCH_CACHE_ENTRIES = 300;
-	const MAX_BATCH_CACHE_BYTES = 3_000_000;
 	const config = () => window.context?.extensions?.fetch_and_summarize;
 
 	function rememberBatchSummary(id, data) {
 		const item = {
 			summary: data.summary,
 			source: data.source === 'feed' ? 'feed' : 'article',
-			bytes: new TextEncoder().encode(data.summary).length + 128,
 		};
 		batchSummaries.delete(id);
 		batchSummaries.set(id, item);
-		let totalBytes = Array.from(batchSummaries.values()).reduce((total, cached) => total + cached.bytes, 0);
-		while (batchSummaries.size > MAX_BATCH_CACHE_ENTRIES || totalBytes > MAX_BATCH_CACHE_BYTES) {
-			const oldestId = batchSummaries.keys().next().value;
-			totalBytes -= batchSummaries.get(oldestId).bytes;
-			batchSummaries.delete(oldestId);
-		}
 		return item;
 	}
 
@@ -59,48 +49,6 @@
 			throw error;
 		}
 		return data;
-	}
-
-	function currentFeedId() {
-		const get = new URLSearchParams(window.location?.search || '').get('get') || '';
-		if (/^f_\d{1,20}$/.test(get)) return get.slice(2);
-		const pathMatch = (window.location?.pathname || '').match(/(?:^|\/)f_(\d{1,20})(?:\/|$)/);
-		if (pathMatch) return pathMatch[1];
-		const selected = document.querySelector('#aside_feed li.active[id^="f_"]');
-		return selected?.id.startsWith('f_') ? selected.id.slice(2) : '';
-	}
-
-	function addUnreadButton(settings) {
-		const stream = document.querySelector('#stream.normal');
-		const feedId = currentFeedId();
-		if (!stream || feedId === '') return;
-		const oldToolbar = stream.querySelector('.fetchandsummarize-feed-toolbar');
-		if (oldToolbar?.dataset.feedId === feedId) return;
-		oldToolbar?.remove();
-
-		const toolbar = document.createElement('div');
-		toolbar.className = 'fetchandsummarize-feed-toolbar';
-		toolbar.dataset.feedId = feedId;
-		const description = document.createElement('span');
-		description.className = 'fetchandsummarize-feed-label';
-		description.textContent = settings.i18n.unreadDescription;
-		const button = document.createElement('button');
-		button.className = 'btn fetchandsummarize-unread';
-		button.type = 'button';
-		button.dataset.feedId = feedId;
-		button.textContent = settings.i18n.unreadButton;
-		const status = document.createElement('span');
-		status.className = 'fetchandsummarize-unread-status';
-		status.id = `fetchandsummarize-unread-status-${feedId}`;
-		status.setAttribute('role', 'status');
-		status.setAttribute('aria-live', 'polite');
-		button.setAttribute('aria-describedby', status.id);
-		toolbar.append(description, button, status);
-		const firstDateSeparator = stream.querySelector(':scope > .transition');
-		const firstEntry = stream.querySelector(':scope > .flux') || stream.querySelector('.flux');
-		const insertionPoint = firstDateSeparator || firstEntry;
-		if (insertionPoint) stream.insertBefore(toolbar, insertionPoint);
-		else stream.prepend(toolbar);
 	}
 
 	function addButtons() {
@@ -147,7 +95,6 @@
 			const cached = batchSummaries.get(button.dataset.entryId);
 			if (cached) showSummary(button.dataset.entryId, cached, settings);
 		});
-		addUnreadButton(settings);
 	}
 
 	document.addEventListener('freshrss:openArticle', async (event) => {
@@ -170,53 +117,6 @@
 	});
 
 	document.addEventListener('click', async (event) => {
-		const unreadButton = event.target.closest('.fetchandsummarize-unread');
-		if (unreadButton) {
-			event.preventDefault();
-			const feedId = unreadButton.dataset.feedId;
-			if (activeFeedJobs.has(feedId)) return;
-			const settings = config();
-			const status = document.getElementById(`fetchandsummarize-unread-status-${feedId}`);
-			if (!settings || !status) return;
-
-			activeFeedJobs.add(feedId);
-			unreadButton.disabled = true;
-			status.setAttribute('role', 'status');
-			try {
-				const unread = await postJson(settings.unreadUrl, { feed_id: feedId, _csrf: window.context.csrf }, settings.i18n.unreadError);
-				const ids = Array.isArray(unread.ids) ? unread.ids.filter((id) => typeof id === 'string' && /^\d{1,20}$/.test(id)) : [];
-				if (ids.length === 0) {
-					status.textContent = settings.i18n.unreadEmpty;
-					return;
-				}
-				let completed = 0;
-				let failed = 0;
-				for (let index = 0; index < ids.length; index++) {
-					status.textContent = settings.i18n.unreadProgress
-						.replace('{current}', String(index + 1))
-						.replace('{total}', String(ids.length));
-					try {
-						const data = await postJson(settings.url, { id: ids[index], _csrf: window.context.csrf }, settings.i18n.error);
-						showSummary(ids[index], data, settings);
-						completed++;
-					} catch (error) {
-						failed++;
-						if (error?.httpStatus === 401 || error?.httpStatus === 403) throw error;
-					}
-				}
-				status.textContent = failed === 0
-					? settings.i18n.unreadComplete.replace('{count}', String(completed))
-					: settings.i18n.unreadPartial.replace('{count}', String(completed)).replace('{total}', String(ids.length)).replace('{failed}', String(failed));
-			} catch (error) {
-				status.setAttribute('role', 'alert');
-				status.textContent = error instanceof Error ? error.message : settings.i18n.unreadError;
-			} finally {
-				activeFeedJobs.delete(feedId);
-				unreadButton.disabled = false;
-			}
-			return;
-		}
-
 		const button = event.target.closest('.fetchandsummarize-button');
 		if (!button) return;
 		event.preventDefault();

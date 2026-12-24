@@ -12,6 +12,7 @@ class Minz_Extension {
 	}
 	public function hasFile(string $filename): bool { return isset($GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename]); }
 	public function getFile(string $filename): ?string { return $GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename] ?? null; }
+	protected function getExtensionUserPath(): string { return $GLOBALS['fas_ext_dir']; }
 }
 final class FreshRSS_TestUserConfiguration {
 	public array $extensions = [
@@ -22,6 +23,7 @@ final class FreshRSS_TestUserConfiguration {
 			'prompt' => 'old prompt',
 			'api_key' => 'saved-secret',
 			'other' => 'preserve-me',
+			'auto_summarize_feeds' => [7, 42],
 		],
 	];
 	public bool $saved = false;
@@ -53,6 +55,7 @@ $GLOBALS['fas_user'] = 'alice';
 $GLOBALS['fas_files'] = [];
 $GLOBALS['fas_remove_calls'] = 0;
 $GLOBALS['fas_remove_failure'] = '';
+$GLOBALS['fas_ext_dir'] = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'fas_cfg_' . getmypid();
 $_POST = [
 	'_csrf' => 'test-token',
 	'provider' => 'openai',
@@ -60,6 +63,7 @@ $_POST = [
 	'api_url' => 'https://api.openai.com/v1',
 	'prompt' => 'new prompt',
 	'api_key' => '',
+	'auto_summarize_limit' => '25',
 ];
 if ($scenario === 'change-provider') {
 	$_POST['provider'] = 'gemini';
@@ -71,6 +75,14 @@ if ($scenario === 'change-provider') {
 	$_POST['api_key'] = 'replacement-secret';
 } elseif ($scenario === 'invalid') {
 	$_POST['model'] = 'not a valid model';
+} elseif ($scenario === 'limit-default') {
+	$_POST['auto_summarize_limit'] = '';
+} elseif ($scenario === 'limit-zero') {
+	$_POST['auto_summarize_limit'] = '0';
+} elseif ($scenario === 'limit-out-of-range') {
+	$_POST['auto_summarize_limit'] = '1001';
+} elseif ($scenario === 'limit-non-numeric') {
+	$_POST['auto_summarize_limit'] = 'abc';
 }
 
 require_once dirname(__DIR__) . '/extension.php';

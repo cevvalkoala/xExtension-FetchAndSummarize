@@ -1,0 +1,325 @@
+<?php
+declare(strict_types=1);
+
+use FetchAndSummarize\AutoQueue;
+use FetchAndSummarize\QueueWorker;
+use FetchAndSummarize\Summarizer;
+
+final class Minz_Log {
+	/** @var list<string> */
+	public static array $warnings = [];
+	public static function warning(string $message): void { self::$warnings[] = $message; }
+}
+
+final class FreshRSS_Feed {
+	public function __construct(private int $id) {}
+	public function id(): int { return $this->id; }
+}
+
+final class FreshRSS_Entry {
+	public function __construct(
+		private int $feedId,
+		private string $guid,
+		private string $link,
+		private string $content,
+		private bool $read = false,
+		private bool $favorite = false,
+		private int $lastModified = 100
+	) {}
+	public function feedId(): int { return $this->feedId; }
+	public function guid(): string { return $this->guid; }
+	public function link(): string { return $this->link; }
+	public function content(bool $raw = false): string { return $this->content; }
+	public function _content(string $content): void { $this->content = $content; }
+	public function isRead(): bool { return $this->read; }
+	public function _isRead(bool $read): void { $this->read = $read; }
+	public function isFavorite(): bool { return $this->favorite; }
+	public function lastModified(): int { return $this->lastModified; }
+	public function _lastModified(int $ts): void { $this->lastModified = $ts; }
+	/** @return array<string,mixed> */
+	public function toArray(): array {
+		return [
+			'id_feed' => $this->feedId,
+			'guid' => $this->guid,
+			'link' => $this->link,
+			'content' => $this->content,
+			'is_read' => $this->read ? 1 : 0,
+			'is_favorite' => $this->favorite ? 1 : 0,
+			'lastModified' => $this->lastModified,
+		];
+	}
+}
+
+final class FreshRSS_TestUserConfiguration {
+	public array $extensions = [
+		'FetchAndSummarize' => [
+			'provider' => 'openai',
+			'model' => 'gpt-4o-mini',
+			'api_url' => 'https://api.openai.com/v1',
+			'prompt' => '',
+			'api_key' => 'test-key',
+			'auto_summarize_feeds' => [10, 20],
+			'auto_summarize_limit' => 2,
+		],
+	];
+}
+
+final class FreshRSS_Context {
+	public static FreshRSS_TestUserConfiguration $conf;
+	public static function userConf(): FreshRSS_TestUserConfiguration { return self::$conf; }
+}
+
+class Minz_Extension {
+	public function getName(): string { return 'FetchAndSummarize'; }
+	protected function getExtensionUserPath(): string { return $GLOBALS['fas_queue_dir']; }
+}
+
+final class FakeEntryDao {
+	/** @var array<string,FreshRSS_Entry> */
+	public array $entries = [];
+	/** @var list<array<string,mixed>> */
+	public array $updates = [];
+	/** @var callable|null */
+	public $onLookup = null;
+
+	public function put(FreshRSS_Entry $entry): void {
+		$this->entries[$entry->feedId() . "\0" . $entry->guid()] = $entry;
+	}
+
+	public function searchByGuid(int $feedId, string $guid): ?FreshRSS_Entry {
+		if ($this->onLookup !== null) {
+			($this->onLookup)($feedId, $guid);
+		}
+		return $this->entries[$feedId . "\0" . $guid] ?? null;
+	}
+
+	/** @param array<string,mixed> $values */
+	public function updateEntry(array $values): bool {
+		$this->updates[] = $values;
+		$key = $values['id_feed'] . "\0" . $values['guid'];
+		if (!isset($this->entries[$key])) {
+			return false;
+		}
+		$entry = $this->entries[$key];
+		$entry->_content((string)$values['content']);
+		$entry->_lastModified((int)$values['lastModified']);
+		return true;
+	}
+}
+
+$check = static function (bool $condition, string $message): void {
+	if (!$condition) {
+		throw new RuntimeException($message);
+	}
+};
+
+$tempDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'fas_autoq_' . bin2hex(random_bytes(6));
+mkdir($tempDir, 0770, true);
+register_shutdown_function(static function () use ($tempDir): void {
+	if (is_dir($tempDir)) {
+		$files = scandir($tempDir);
+		if (is_array($files)) {
+			foreach ($files as $file) {
+				if ($file !== '.' && $file !== '..') {
+					@unlink($tempDir . DIRECTORY_SEPARATOR . $file);
+				}
+			}
+		}
+		@rmdir($tempDir);
+	}
+});
+
+$GLOBALS['fas_queue_dir'] = $tempDir;
+FreshRSS_Context::$conf = new FreshRSS_TestUserConfiguration();
+require_once dirname(__DIR__) . '/extension.php';
+
+// 1. AutoQueue basic operations & deduplication
+$q = new AutoQueue($tempDir);
+$check($q->count() === 0, 'empty queue should have count 0');
+$check($q->enqueue(10, 'g1', 1000) === true, 'first enqueue should succeed');
+$check($q->enqueue(10, 'g1', 1005) === false, 'duplicate enqueue should be ignored');
+$check($q->enqueue(10, 'g2', 1010) === true, 'second item enqueue should succeed');
+$check($q->enqueue(0, 'bad', 1010) === false, 'invalid feed id should be ignored');
+$check($q->enqueue(10, '   ', 1010) === false, 'blank guid should be ignored');
+$check($q->count() === 2, 'queue should hold 2 items');
+$q->updateItem(10, 'g1', 2);
+$snap = $q->snapshot();
+$check($snap[0]['attempts'] === 2 && $snap[0]['queued_at'] === 1000, 'updateItem should preserve queued_at and update attempts');
+$q->remove(10, 'g1');
+$check($q->count() === 1, 'queue should have 1 item after remove');
+$q->remove(10, 'g2');
+$check($q->count() === 0, 'queue should be empty');
+$check(!is_file($tempDir . DIRECTORY_SEPARATOR . AutoQueue::QUEUE_FILE), 'queue file should be deleted when empty');
+
+// 2. Worker lock exclusivity
+$lock1 = $q->acquireWorkerLock();
+$check(is_resource($lock1), 'first worker lock should succeed');
+$lock2 = $q->acquireWorkerLock();
+$check($lock2 === null, 'second worker lock should be rejected');
+$q->releaseWorkerLock($lock1);
+$lock3 = $q->acquireWorkerLock();
+$check(is_resource($lock3), 'worker lock should be reacquirable after release');
+$q->releaseWorkerLock($lock3);
+
+// 3. Summarizer HTML format & strip helpers
+$formatted = Summarizer::formatPrependedSummary("<script>alert(1)</script>\n\nLine 2\nLine 3", 'Source <b>label</b>');
+$check(!str_contains($formatted, '<script>'), 'raw script tag must be escaped');
+$check(str_contains($formatted, '&lt;script&gt;alert(1)&lt;/script&gt;'), 'script tag must be HTML-escaped');
+$check(str_contains($formatted, '&lt;b&gt;label&lt;/b&gt;'), 'source label must be HTML-escaped');
+$check(str_contains($formatted, '<br />'), 'single newline must become br');
+$check(Summarizer::hasPrependedSummary($formatted), 'hasPrependedSummary must detect formatted block');
+$combined = $formatted . '<p>Original article text.</p>';
+$check(Summarizer::stripPrependedSummary($combined) === '<p>Original article text.</p>', 'stripPrependedSummary must recover original body');
+$check(Summarizer::stripPrependedSummary('<p>No summary</p>') === '<p>No summary</p>', 'stripPrependedSummary must leave unsummarized HTML unchanged');
+
+// 4. entry_before_add filtering & auto_summarize_limit & reset on feed_before_actualize
+$ext = new FetchAndSummarizeExtension();
+$ext->onFeedBeforeActualize(new FreshRSS_Feed(10));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'read-item', 'https://news.example/r', '<p>text</p>', true));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(99, 'not-opted-in', 'https://news.example/n', '<p>text</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'no-link', '', '<p>text</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, '', 'https://news.example/ng', '<p>text</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'already-sum', 'https://news.example/a', $combined, false));
+$check($q->count() === 0, 'filtered entries must not be enqueued');
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-1', 'https://news.example/1', '<p>1</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-1', 'https://news.example/1', '<p>1</p>', false)); // duplicate
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-2', 'https://news.example/2', '<p>2</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-3', 'https://news.example/3', '<p>3</p>', false)); // over limit=2
+$check(array_column($q->snapshot(), 'guid') === ['ok-1', 'ok-2'], 'limit=2 should cap newly enqueued items per feed');
+$ext->onFeedBeforeActualize(new FreshRSS_Feed(10));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-3', 'https://news.example/3', '<p>3</p>', false));
+$check(array_column($q->snapshot(), 'guid') === ['ok-1', 'ok-2', 'ok-3'], 'feed_before_actualize should reset counter');
+FreshRSS_Context::$conf->extensions['FetchAndSummarize']['auto_summarize_limit'] = 0; // unlimited
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-4', 'https://news.example/4', '<p>4</p>', false));
+$ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'ok-5', 'https://news.example/5', '<p>5</p>', false));
+$check(count($q->snapshot()) === 5, 'limit=0 should allow unlimited enqueues');
+
+// Fail-open when queue directory is unusable
+$brokenDir = $tempDir . DIRECTORY_SEPARATOR . 'file_not_dir';
+file_put_contents($brokenDir, 'x');
+$GLOBALS['fas_queue_dir'] = $brokenDir;
+$returned = $ext->onEntryBeforeAdd(new FreshRSS_Entry(10, 'fail-open', 'https://news.example/fo', '<p>fo</p>', false));
+$check($returned->guid() === 'fail-open', 'onEntryBeforeAdd must fail open and return entry');
+$GLOBALS['fas_queue_dir'] = $tempDir;
+
+// 5. QueueWorker locked exit & invalid config preservation
+$lockedDir = $tempDir . DIRECTORY_SEPARATOR . 'worker';
+mkdir($lockedDir, 0770, true);
+$wq = new AutoQueue($lockedDir);
+$wq->enqueue(10, 'keep-me', 1000);
+$dao = new FakeEntryDao();
+$hold = $wq->acquireWorkerLock();
+$lockedStats = QueueWorker::run($ext, $dao, $wq);
+$wq->releaseWorkerLock($hold);
+$check($lockedStats['locked'] === true && $wq->count() === 1, 'worker must exit cleanly when lock held');
+
+FreshRSS_Context::$conf->extensions['FetchAndSummarize']['api_key'] = '';
+$invalidStats = QueueWorker::run($ext, $dao, $wq);
+$check($invalidStats['invalid_config'] === true && $wq->count() === 1, 'invalid config must leave queue intact');
+FreshRSS_Context::$conf->extensions['FetchAndSummarize']['api_key'] = 'test-key';
+
+// 6. Worker grace period, disabled feed, read skip, already-summarized skip, XSS escape, COALESCE nulls, concurrent read, retry cap
+$wq->remove(10, 'keep-me');
+$now = 2000;
+$wq->enqueue(99, 'disabled-feed', $now);
+$wq->enqueue(10, 'missing-recent', $now - 100);
+$wq->enqueue(10, 'missing-old', $now - 400);
+$wq->enqueue(10, 'already-read', $now);
+$wq->enqueue(10, 'already-summarized', $now);
+$wq->enqueue(10, 'xss-item', $now);
+$wq->enqueue(10, 'read-midflight', $now);
+$wq->enqueue(10, 'flaky-item', $now);
+
+$dao->put(new FreshRSS_Entry(10, 'already-read', 'https://news.example/r', '<p>r</p>', true));
+$dao->put(new FreshRSS_Entry(10, 'already-summarized', 'https://news.example/a', $combined, false));
+$dao->put(new FreshRSS_Entry(10, 'xss-item', 'https://news.example/x', '<p>Body &amp; more</p>', false, true));
+$dao->put(new FreshRSS_Entry(10, 'read-midflight', 'https://news.example/m', '<p>Mid</p>', false));
+$dao->put(new FreshRSS_Entry(10, 'flaky-item', 'https://news.example/f', '<p>Flake</p>', false));
+
+$stats1 = QueueWorker::run(
+	$ext,
+	$dao,
+	$wq,
+	0,
+	0,
+	static function (FetchAndSummarizeExtension $e, string $link, string $content) use ($dao): array {
+		if (str_ends_with($link, '/f')) {
+			throw new RuntimeException('secret https://internal.example/key=xyz');
+		}
+		if (str_ends_with($link, '/m')) {
+			// User marks entry read while AI request is in flight
+			$dao->searchByGuid(10, 'read-midflight')->_isRead(true);
+			return ['summary' => 'should not overwrite', 'source' => 'article'];
+		}
+		return ['summary' => '<img src=x onerror=alert(1)> Summary text', 'source' => 'article'];
+	},
+	static fn (string $source): string => $source === 'feed' ? 'Feed source' : 'Article source',
+	static fn (): int => $now
+);
+
+$check($stats1['summarized'] === 1, 'only xss-item should be written');
+$check($stats1['kept_missing'] === 1, 'missing-recent must stay in queue during grace window');
+$check($stats1['retried'] === 1, 'flaky-item must be retried on attempt 1');
+$check(count($dao->updates) === 1, 'updateEntry should be called once');
+$update = $dao->updates[0];
+$check($update['is_read'] === null && $update['is_favorite'] === null, 'updateEntry must pass null for is_read and is_favorite');
+$check(!str_contains((string)$update['content'], '<img src=x'), 'XSS payload must be escaped in stored content');
+$check(str_contains((string)$update['content'], '&lt;img src=x onerror=alert(1)&gt;'), 'escaped XSS text must be present');
+$check(str_contains((string)$update['content'], '<p>Body &amp; more</p>'), 'original body must follow summary');
+$check($update['lastModified'] === $now, 'lastModified must be bumped');
+
+// Warning must never include exception message / URL
+foreach (Minz_Log::$warnings as $w) {
+	$check(!str_contains($w, 'secret') && !str_contains($w, 'internal.example'), 'warning leaked exception details');
+}
+
+// Remaining items: missing-recent (attempts=0), flaky-item (attempts=1)
+$remainingGuids = array_column($wq->snapshot(), 'guid');
+$check($remainingGuids === ['missing-recent', 'flaky-item'], 'unexpected remaining queue after pass 1');
+
+// Pass 2 & Pass 3 exhaust MAX_ATTEMPTS = 3 for flaky-item
+$alwaysFail = static function (): array { throw new RuntimeException('boom'); };
+QueueWorker::run($ext, $dao, $wq, 0, 0, $alwaysFail, null, static fn (): int => $now);
+$check(array_column($wq->snapshot(), 'guid') === ['missing-recent', 'flaky-item'], 'flaky-item should stay after attempt 2');
+QueueWorker::run($ext, $dao, $wq, 0, 0, $alwaysFail, null, static fn (): int => $now);
+$check(array_column($wq->snapshot(), 'guid') === ['missing-recent'], 'flaky-item must be dropped after MAX_ATTEMPTS=3');
+
+// Pass 4 after grace window expires drops missing-recent
+QueueWorker::run($ext, $dao, $wq, 0, 0, $alwaysFail, null, static fn (): int => $now + AutoQueue::MISSING_GRACE_SECONDS + 1);
+$check($wq->count() === 0, 'missing entry past grace window must be removed');
+
+// 7. maxItems cap
+$wq->enqueue(10, 'cap-1', $now);
+$wq->enqueue(10, 'cap-2', $now);
+$dao->put(new FreshRSS_Entry(10, 'cap-1', 'https://news.example/c1', '<p>1</p>', false));
+$dao->put(new FreshRSS_Entry(10, 'cap-2', 'https://news.example/c2', '<p>2</p>', false));
+$capStats = QueueWorker::run(
+	$ext,
+	$dao,
+	$wq,
+	1,
+	0,
+	static fn (): array => ['summary' => 'ok', 'source' => 'feed'],
+	null,
+	static fn (): int => $now
+);
+$check($capStats['processed'] === 1 && array_column($wq->snapshot(), 'guid') === ['cap-2'], 'maxItems=1 must stop after one item');
+
+// 8. maxSeconds cap
+$tick = $now;
+$clock = static function () use (&$tick): int { return $tick; };
+$wq->enqueue(10, 'time-1', $now);
+$dao->put(new FreshRSS_Entry(10, 'time-1', 'https://news.example/t1', '<p>1</p>', false));
+$timeStats = QueueWorker::run(
+	$ext,
+	$dao,
+	$wq,
+	0,
+	5,
+	static function () use (&$tick): array { $tick += 10; return ['summary' => 'ok', 'source' => 'article']; },
+	null,
+	$clock
+);
+$check($timeStats['processed'] === 1 && array_column($wq->snapshot(), 'guid') === ['time-1'], 'maxSeconds must stop before next item once elapsed');
+
+echo "auto queue fixture passed\n";

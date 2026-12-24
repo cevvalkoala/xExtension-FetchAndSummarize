@@ -1,0 +1,237 @@
+<?php
+declare(strict_types=1);
+
+namespace FetchAndSummarize;
+
+final class AutoQueue {
+	public const QUEUE_FILE = 'auto_queue.json';
+	public const QUEUE_LOCK_FILE = 'auto_queue.lock';
+	public const WORKER_LOCK_FILE = 'auto_worker.lock';
+	public const MISSING_GRACE_SECONDS = 300;
+	public const MAX_ATTEMPTS = 3;
+
+	private string $directory;
+
+	public function __construct(string $directory) {
+		$this->directory = rtrim($directory, "/\\");
+	}
+
+	public function enqueue(int $feedId, string $guid, int $now): bool {
+		if ($feedId < 1 || trim($guid) === '') {
+			return false;
+		}
+		return $this->withQueueLock(function () use ($feedId, $guid, $now): bool {
+			$items = $this->readItemsUnlocked();
+			foreach ($items as $item) {
+				if ($item['feed_id'] === $feedId && $item['guid'] === $guid) {
+					return false;
+				}
+			}
+			$items[] = [
+				'feed_id' => $feedId,
+				'guid' => $guid,
+				'queued_at' => $now,
+				'attempts' => 0,
+			];
+			$this->writeItemsUnlocked($items);
+			return true;
+		});
+	}
+
+	/**
+	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int}>
+	 */
+	public function snapshot(): array {
+		if (!is_file($this->queuePath())) {
+			return [];
+		}
+		return $this->withQueueLock(fn (): array => $this->readItemsUnlocked());
+	}
+
+	public function updateItem(int $feedId, string $guid, int $attempts): void {
+		if ($feedId < 1 || trim($guid) === '' || !is_file($this->queuePath())) {
+			return;
+		}
+		$attempts = max(0, $attempts);
+		$this->withQueueLock(function () use ($feedId, $guid, $attempts): void {
+			$items = $this->readItemsUnlocked();
+			$changed = false;
+			foreach ($items as &$item) {
+				if ($item['feed_id'] === $feedId && $item['guid'] === $guid) {
+					$item['attempts'] = $attempts;
+					$changed = true;
+					break;
+				}
+			}
+			unset($item);
+			if ($changed) {
+				$this->writeItemsUnlocked($items);
+			}
+		});
+	}
+
+	public function remove(int $feedId, string $guid): void {
+		if ($feedId < 1 || trim($guid) === '' || !is_file($this->queuePath())) {
+			return;
+		}
+		$this->withQueueLock(function () use ($feedId, $guid): void {
+			$items = $this->readItemsUnlocked();
+			$filtered = array_values(array_filter(
+				$items,
+				static fn (array $item): bool => !($item['feed_id'] === $feedId && $item['guid'] === $guid)
+			));
+			if (count($filtered) === count($items)) {
+				return;
+			}
+			if ($filtered === []) {
+				$path = $this->queuePath();
+				if (is_file($path)) {
+					@unlink($path);
+				}
+				return;
+			}
+			$this->writeItemsUnlocked($filtered);
+		});
+	}
+
+	public function count(): int {
+		if (!is_file($this->queuePath())) {
+			return 0;
+		}
+		return count($this->snapshot());
+	}
+
+	/**
+	 * @return resource|null Returns the open lock handle if acquired, or null if another worker holds it.
+	 */
+	public function acquireWorkerLock() {
+		$this->ensureDirectory();
+		$handle = @fopen($this->path(self::WORKER_LOCK_FILE), 'c+');
+		if (!is_resource($handle)) {
+			throw new \RuntimeException('Could not open auto-summarize worker lock file.');
+		}
+		if (!flock($handle, LOCK_EX | LOCK_NB)) {
+			fclose($handle);
+			return null;
+		}
+		return $handle;
+	}
+
+	/**
+	 * @param resource|null $handle
+	 */
+	public function releaseWorkerLock($handle): void {
+		if (is_resource($handle)) {
+			@flock($handle, LOCK_UN);
+			@fclose($handle);
+		}
+	}
+
+	/**
+	 * @template T
+	 * @param callable():T $callback
+	 * @return T
+	 */
+	private function withQueueLock(callable $callback): mixed {
+		$this->ensureDirectory();
+		$handle = @fopen($this->path(self::QUEUE_LOCK_FILE), 'c+');
+		if (!is_resource($handle)) {
+			throw new \RuntimeException('Could not open auto-summarize queue lock file.');
+		}
+		try {
+			if (!flock($handle, LOCK_EX)) {
+				throw new \RuntimeException('Could not lock auto-summarize queue.');
+			}
+			return $callback();
+		} finally {
+			@flock($handle, LOCK_UN);
+			@fclose($handle);
+		}
+	}
+
+	/**
+	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int}>
+	 */
+	private function readItemsUnlocked(): array {
+		$path = $this->queuePath();
+		if (!is_file($path)) {
+			return [];
+		}
+		$raw = @file_get_contents($path);
+		if (!is_string($raw) || $raw === '') {
+			return [];
+		}
+		$decoded = json_decode($raw, true);
+		$items = is_array($decoded) ? ($decoded['items'] ?? null) : null;
+		if (!is_array($items)) {
+			return [];
+		}
+		$valid = [];
+		foreach ($items as $item) {
+			if (
+				!is_array($item)
+				|| !is_int($item['feed_id'] ?? null)
+				|| $item['feed_id'] < 1
+				|| !is_string($item['guid'] ?? null)
+				|| trim($item['guid']) === ''
+				|| !is_int($item['queued_at'] ?? null)
+				|| !is_int($item['attempts'] ?? null)
+				|| $item['attempts'] < 0
+			) {
+				continue;
+			}
+			$valid[] = [
+				'feed_id' => $item['feed_id'],
+				'guid' => $item['guid'],
+				'queued_at' => $item['queued_at'],
+				'attempts' => $item['attempts'],
+			];
+		}
+		return $valid;
+	}
+
+	/**
+	 * @param list<array{feed_id:int,guid:string,queued_at:int,attempts:int}> $items
+	 */
+	private function writeItemsUnlocked(array $items): void {
+		$encoded = json_encode(
+			['items' => array_values($items)],
+			JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
+		);
+		$tmp = @tempnam($this->directory, 'fas_q_');
+		if (!is_string($tmp)) {
+			throw new \RuntimeException('Could not create temporary auto-summarize queue file.');
+		}
+		try {
+			$written = @file_put_contents($tmp, $encoded, LOCK_EX);
+			if ($written === false || $written !== strlen($encoded)) {
+				throw new \RuntimeException('Could not write temporary auto-summarize queue file.');
+			}
+			if (!@rename($tmp, $this->queuePath())) {
+				throw new \RuntimeException('Could not atomically replace auto-summarize queue file.');
+			}
+		} catch (\Throwable $e) {
+			if (is_file($tmp)) {
+				@unlink($tmp);
+			}
+			throw $e;
+		}
+	}
+
+	private function ensureDirectory(): void {
+		if ($this->directory === '') {
+			throw new \RuntimeException('Auto-summarize queue directory is empty.');
+		}
+		if (!is_dir($this->directory) && !@mkdir($this->directory, 0770, true) && !is_dir($this->directory)) {
+			throw new \RuntimeException('Could not create auto-summarize queue directory.');
+		}
+	}
+
+	private function queuePath(): string {
+		return $this->path(self::QUEUE_FILE);
+	}
+
+	private function path(string $filename): string {
+		return $this->directory . DIRECTORY_SEPARATOR . $filename;
+	}
+}

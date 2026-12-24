@@ -185,10 +185,12 @@ $test('FreshRSS configuration is saved atomically and keeps provider keys scoped
 			$settings = $data['extensions']['FetchAndSummarize'];
 			$assert($data['saved'] === true && $settings['model'] === 'new-model' && $settings['prompt'] === 'new prompt');
 			$assert($settings['api_key'] === 'saved-secret' && $settings['other'] === 'preserve-me');
+			$assert($settings['auto_summarize_limit'] === 25 && $settings['auto_summarize_feeds'] === [7, 42]);
 		},
 		'change-provider' => static function (array $data) use ($assert): void {
 			$settings = $data['extensions']['FetchAndSummarize'];
 			$assert($settings['provider'] === 'gemini' && $settings['api_key'] === '');
+			$assert($settings['auto_summarize_feeds'] === [7, 42]);
 		},
 		'clear-key' => static function (array $data) use ($assert): void {
 			$assert($data['extensions']['FetchAndSummarize']['api_key'] === '');
@@ -197,6 +199,20 @@ $test('FreshRSS configuration is saved atomically and keeps provider keys scoped
 			$assert($data['extensions']['FetchAndSummarize']['api_key'] === 'replacement-secret');
 		},
 		'invalid' => static function (array $data) use ($assert): void {
+			$assert($data['saved'] === false && $data['notification'][0] === 'bad');
+		},
+		'limit-default' => static function (array $data) use ($assert): void {
+			$settings = $data['extensions']['FetchAndSummarize'];
+			$assert($data['saved'] === true && $settings['auto_summarize_limit'] === 10 && $settings['auto_summarize_feeds'] === [7, 42]);
+		},
+		'limit-zero' => static function (array $data) use ($assert): void {
+			$settings = $data['extensions']['FetchAndSummarize'];
+			$assert($data['saved'] === true && $settings['auto_summarize_limit'] === 0 && $settings['auto_summarize_feeds'] === [7, 42]);
+		},
+		'limit-out-of-range' => static function (array $data) use ($assert): void {
+			$assert($data['saved'] === false && $data['notification'][0] === 'bad');
+		},
+		'limit-non-numeric' => static function (array $data) use ($assert): void {
 			$assert($data['saved'] === false && $data['notification'][0] === 'bad');
 		},
 	];
@@ -217,7 +233,7 @@ $test('FreshRSS configuration is saved atomically and keeps provider keys scoped
 	}
 });
 
-$test('summaries are cached per entry and invalidated when source or settings change', static function () use ($assert): void {
+$test('summaries are cached without cap and removed when entries are read or pruned', static function () use ($assert): void {
 	$pipes = [];
 	$process = proc_open([PHP_BINARY, __DIR__ . '/cache-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
 	if (!is_resource($process)) throw new RuntimeException('could not start summary cache case');
@@ -233,9 +249,26 @@ $test('summaries are cached per entry and invalidated when source or settings ch
 	$assert($data['hit'] === ['summary' => 'cached result', 'source' => 'article']);
 	$assert($data['feedHit'] === ['summary' => 'feed result', 'source' => 'feed']);
 	$assert(count($data['files']) === 1);
-	$assert($data['cacheEntryCount'] <= 300 && $data['cacheBytes'] <= 3_000_000);
-	$assert($data['countCappedEntryCount'] === 300);
+	$assert($data['cacheEntryCount'] === 261 && $data['cacheBytes'] > 3_000_000, 'byte cap should be removed');
+	$assert($data['countUncappedEntryCount'] === 320, 'entry count cap should be removed');
+	$assert($data['keptAfterUnreadHook'] === true && $data['removedAfterReadHook'] === true && $data['otherKeptAfterReadHook'] === true);
+	$assert($data['deletedWhenEmpty'] === true, 'empty summaries.json should be deleted');
+	$assert($data['pruneDaoFailurePreserved'] === true, 'DAO failures must not wipe cache');
+	$assert($data['pruneRemaining'] === ['30'], 'maintenance prune should keep only unread existing entries');
 	$assert(!str_contains(json_encode($data['files'], JSON_THROW_ON_ERROR), 'must-not-be-cached'));
+});
+
+$test('auto-summarize queue, hooks, and worker enforce safety and limits', static function () use ($assert): void {
+	$pipes = [];
+	$process = proc_open([PHP_BINARY, __DIR__ . '/auto-queue-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+	if (!is_resource($process)) throw new RuntimeException('could not start auto queue case');
+	fclose($pipes[0]);
+	$output = stream_get_contents($pipes[1]);
+	$error = stream_get_contents($pipes[2]);
+	fclose($pipes[1]);
+	fclose($pipes[2]);
+	$status = proc_close($process);
+	$assert($status === 0 && trim($output) === 'auto queue fixture passed', 'auto queue child failed: ' . $error . $output);
 });
 
 $test('summary cache clearing is scoped and guarded', static function () use ($assert): void {
@@ -251,13 +284,21 @@ $test('summary cache clearing is scoped and guarded', static function () use ($a
 	$assert($status === 0 && trim($output) === 'cache clear fixture passed', 'cache clear child failed: ' . $error);
 });
 
-$test('settings reject invalid providers, models, and API URL schemes', static function () use ($throws): void {
+$test('settings reject invalid providers, models, and API URL schemes', static function () use ($assert, $throws): void {
 	$throws(static fn () => Settings::validate('unknown', 'model', 'https://api.example', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'bad model', 'https://api.openai.com/v1', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', 'http://api.example', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('ollama', 'model', 'http://user:pass@localhost:11435', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', 'https://api.example/?token=secret', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'model', Settings::DEFAULT_URLS['openai'], str_repeat('x', 4001)), InvalidArgumentException::class);
+	$assert(Settings::validateAutoSummarizeLimit('') === 10);
+	$assert(Settings::validateAutoSummarizeLimit('0') === 0);
+	$assert(Settings::validateAutoSummarizeLimit('1000') === 1000);
+	$throws(static fn () => Settings::validateAutoSummarizeLimit('-1'), InvalidArgumentException::class);
+	$throws(static fn () => Settings::validateAutoSummarizeLimit('1001'), InvalidArgumentException::class);
+	$throws(static fn () => Settings::validateAutoSummarizeLimit('10.5'), InvalidArgumentException::class);
+	$assert(Settings::normalizeFeedIds([9, '3', 3, 0, -2, 'bad', '9', 15]) === [3, 9, 15]);
+	$assert(Settings::normalizeFeedIds('invalid') === []);
 });
 
 $test('entry IDs remain numeric strings and never convert to integers', static function () use ($assert): void {
@@ -364,9 +405,12 @@ $test('core extension AJAX actions reject missing auth, CSRF, POST, and invalid 
 		'model-wrong-method' => ['models-get', 405],
 		'model-bad-csrf' => ['models-bad-csrf', 403],
 		'model-missing-key' => ['models-no-key', 400],
-		'unread-wrong-method' => ['unread-get', 405],
-		'unread-bad-csrf' => ['unread-bad-csrf', 403],
-		'unread-invalid-feed' => ['unread-invalid-feed', 400],
+		'feed-option-wrong-method' => ['feed-option-get', 405],
+		'feed-option-bad-csrf' => ['feed-option-bad-csrf', 403],
+		'feed-option-invalid-feed' => ['feed-option-invalid-feed', 400],
+		'feed-option-zero-feed' => ['feed-option-zero-feed', 400],
+		'feed-option-invalid-enabled' => ['feed-option-invalid-enabled', 400],
+		'feed-option-missing-feed' => ['feed-option-missing-feed', 404],
 		'cache-wrong-method' => ['cache-get', 405],
 		'cache-bad-csrf' => ['cache-bad-csrf', 403],
 	];
@@ -389,21 +433,50 @@ $test('core extension AJAX actions reject missing auth, CSRF, POST, and invalid 
 	}
 });
 
-$test('unread feed lookup returns only DAO-provided entry IDs', static function () use ($assert): void {
-	$pipes = [];
-	$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'unread-valid'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
-	if (!is_resource($process)) throw new RuntimeException('could not start unread feed case');
-	fclose($pipes[0]);
-	$output = stream_get_contents($pipes[1]);
-	$error = stream_get_contents($pipes[2]);
-	fclose($pipes[1]);
-	fclose($pipes[2]);
-	$status = proc_close($process);
-	$assert($status === 0, 'unread feed child failed: ' . $error);
-	$parts = explode("\n__HTTP__", $output, 2);
-	$data = json_decode($parts[0] ?? '', true);
-	$assert(is_array($data) && $data['ids'] === ['987', '654']);
-	$assert(isset($parts[1]) && (int)$parts[1] === 200);
+$test('feed auto-summarize option endpoint enables and disables feeds cleanly', static function () use ($assert): void {
+	foreach ([
+		'feed-option-enable' => ['feedId' => 77, 'enabled' => true, 'autoSummarizeFeeds' => [12, 77]],
+		'feed-option-disable' => ['feedId' => 12, 'enabled' => false, 'autoSummarizeFeeds' => []],
+	] as $scenario => $expected) {
+		$pipes = [];
+		$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', $scenario], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+		if (!is_resource($process)) throw new RuntimeException('could not start feed option case');
+		fclose($pipes[0]);
+		$output = stream_get_contents($pipes[1]);
+		$error = stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		$status = proc_close($process);
+		$assert($status === 0, $scenario . ' child failed: ' . $error);
+		$parts = explode("\n__HTTP__", $output, 2);
+		$data = json_decode($parts[0] ?? '', true);
+		$assert($data === $expected, $scenario . ' returned unexpected payload');
+		$assert(isset($parts[1]) && (int)$parts[1] === 200);
+	}
+});
+
+$test('read entries bypass and purge summary cache on lookup and summarize', static function () use ($assert): void {
+	foreach (['cache-read' => 200, 'summarize-read' => 422] as $scenario => $expectedStatus) {
+		$pipes = [];
+		$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', $scenario], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+		if (!is_resource($process)) throw new RuntimeException('could not start read cache case');
+		fclose($pipes[0]);
+		$output = stream_get_contents($pipes[1]);
+		$error = stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		$status = proc_close($process);
+		$assert($status === 0, $scenario . ' child failed: ' . $error);
+		[$jsonPart, $rest] = explode("\n__META__", $output, 2);
+		[$metaPart, $httpPart] = explode("\n__HTTP__", $rest, 2);
+		$meta = json_decode($metaPart, true);
+		$assert((int)$httpPart === $expectedStatus, $scenario . ' unexpected HTTP status: ' . $httpPart);
+		$assert($meta['removedIds'] === ['12345678901234567890'], $scenario . ' should purge stale cache');
+		$assert($meta['cacheReadCalled'] === false && $meta['cacheWriteCalled'] === false, $scenario . ' must not use or persist cache for read entry');
+		if ($scenario === 'cache-read') {
+			$assert(json_decode($jsonPart, true) === ['cached' => false]);
+		}
+	}
 });
 
 $test('automatic cached-summary lookup never generates on a cache miss', static function () use ($assert): void {
@@ -443,7 +516,7 @@ $test('automatic cache lookup reports a miss without generating a summary', stat
 $test('metadata and runtime have no parser vendor bundle', static function () use ($assert): void {
 	$root = dirname(__DIR__);
 	$metadata = json_decode((string)file_get_contents($root . '/metadata.json'), true, 512, JSON_THROW_ON_ERROR);
-	$assert($metadata['entrypoint'] === 'FetchAndSummarize' && $metadata['type'] === 'user' && $metadata['version'] === '1.3.0' && $metadata['license'] === 'CC0-1.0');
+	$assert($metadata['entrypoint'] === 'FetchAndSummarize' && $metadata['type'] === 'user' && $metadata['version'] === '2.0.0' && $metadata['license'] === 'CC0-1.0');
 	$extension = (string)file_get_contents($root . '/extension.php');
 	$ajax = (string)file_get_contents($root . '/lib/AjaxActions.php');
 	$assert(str_contains($extension, "'c' => 'extension', 'a' => 'configure'"));
@@ -451,10 +524,13 @@ $test('metadata and runtime have no parser vendor bundle', static function () us
 	$assert(str_contains($extension, 'AjaxActions::dispatch($this, $ajaxAction)'));
 	$assert(str_contains($extension, "'fas_action' => 'summarize'"));
 	$assert(str_contains($extension, "'fas_action' => 'models'"));
-	$assert(str_contains($extension, "'fas_action' => 'unread_ids'"));
+	$assert(str_contains($extension, "'fas_action' => 'set_feed_auto_summarize'"));
 	$assert(str_contains($extension, "'fas_action' => 'cached_summary'"));
-	$assert(str_contains($extension, "'fas_action' => 'cached_summary'"));
+	$assert(!str_contains($extension, 'unread_ids'));
+	$assert(!str_contains($ajax, 'unread_ids'));
 	$assert(str_contains($ajax, "if (\$action === 'models')"));
+	$assert(str_contains($ajax, "if (\$action === 'set_feed_auto_summarize')"));
+	$assert(is_file($root . '/cli/process-queue.php'));
 	$assert(!is_dir($root . '/vendor') && !is_file($root . '/THIRD-PARTY-NOTICES.md'));
 });
 

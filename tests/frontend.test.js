@@ -76,6 +76,7 @@ class Element {
 		if (selector === '.flux_content .content > .text') return this.articleText || null;
 		if (selector === '.flux_content .content') return this.contentArea || null;
 		if (selector === 'a.item-title') return this.titleLink || null;
+		if (selector === 'form') return this.children.find((child) => child.tagName === 'form') || null;
 		const className = selector.slice(1);
 		for (const child of this.children) {
 			if (child.className.includes(className)) return child;
@@ -173,35 +174,65 @@ const controls = new Map([
 	['fas-model-status', modelStatus],
 	['fas-csrf', csrfControl],
 ]);
+const feedUpdate = new Element('div');
+feedUpdate.id = 'feed_update';
+feedUpdate.dataset = { feedId: '77' };
+const feedUpdateForm = new Element('form');
+feedUpdateForm.attributes['data-auto-leave-validation'] = '1';
+feedUpdate.append(feedUpdateForm);
+
 const allElements = () => {
 	const result = [];
 	const visit = (element) => { result.push(element); element.children.forEach(visit); };
 	visit(stream);
 	visit(feedRow);
+	visit(feedUpdate);
 	return result;
 };
 
-global.window = { location: { search: '?c=index&a=normal&get=f_77', pathname: '/i/' }, context: { csrf: 'csrf-test', extensions: { fetch_and_summarize: {
-		url: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=summarize',
-		cachedUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=cached_summary',
-i18n: {
-		button: 'F&S', loading: 'Loading...', error: 'Could not summarize.',
-		summaryFeed: 'Summary source: text provided in the feed item.',
-		summaryArticle: 'Summary source: article fetched from the publisher\'s server.',
-		loadModels: 'Load models', loadingModels: 'Loading models...', modelsLoaded: 'Loaded {count} models.',
-		noModels: 'No models.', modelsError: 'Model list error.',
-		unreadButton: 'F&S Unread', unreadDescription: 'Summarize every unread article in this feed:', unreadProgress: 'Summarizing unread item {current} of {total}...',
-		unreadComplete: 'Summarized {count} unread items.', unreadPartial: 'Summarized {count} of {total}; {failed} failed.',
-		unreadEmpty: 'No unread items.', unreadError: 'Could not load unread items.',
+let confirmResult = false;
+let confirmCalls = 0;
+global.window = {
+	confirm: () => { confirmCalls++; return confirmResult; },
+	location: { search: '?c=index&a=normal&get=f_77', pathname: '/i/' },
+	context: {
+		csrf: 'csrf-test',
+		extensions: {
+			fetch_and_summarize: {
+				url: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=summarize',
+				cachedUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=cached_summary',
+				feedOptionUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=set_feed_auto_summarize',
+				autoSummarizeFeeds: [],
+				modelsUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=models',
+				i18n: {
+					button: 'F&S', loading: 'Loading...', error: 'Could not summarize.',
+					summaryFeed: 'Summary source: text provided in the feed item.',
+					summaryArticle: 'Summary source: article fetched from the publisher\'s server.',
+					loadModels: 'Load models', loadingModels: 'Loading models...', modelsLoaded: 'Loaded {count} models.',
+					noModels: 'No models.', modelsError: 'Model list error.',
+					feedOptionTitle: 'Fetch and Summarize',
+					feedOptionLabel: 'Automatically summarize new unread items in this feed',
+					feedOptionWarning: 'Warning: high AI API costs possible.',
+					feedOptionConfirm: 'Enable automatic summarization?',
+					feedOptionSaving: 'Saving...',
+					feedOptionSavedEnabled: 'Enabled.',
+					feedOptionSavedDisabled: 'Disabled.',
+					feedOptionError: 'Save failed.',
+				},
+			},
+		},
 	},
-modelsUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=models',
-unreadUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=unread_ids',
-} } } };
+};
 global.document = {
 	body: { addEventListener: (name, handler) => bodyHandlers.set(name, handler) },
 	addEventListener: (name, handler) => handlers.set(name, handler),
 	querySelectorAll: (selector) => selector === '[id^="flux_"]' ? entries : (selector === '.fetchandsummarize-unread' ? allElements().filter((element) => element.className.includes('fetchandsummarize-unread')) : []),
-	querySelector: (selector) => selector === '#aside_feed li.active[id^="f_"]' ? feedRow : (selector === '#stream.normal' ? stream : null),
+	querySelector: (selector) => {
+		if (selector === '#aside_feed li.active[id^="f_"]') return feedRow;
+		if (selector === '#stream.normal') return stream;
+		if (selector === '#feed_update[data-feed-id]') return feedUpdate;
+		return null;
+	},
 	createElement: (tagName) => new Element(tagName),
 	getElementById: (id) => controls.get(id) || allElements().find((element) => element.id === id) || null,
 };
@@ -209,6 +240,8 @@ global.document = {
 let requests = 0;
 let modelRequests = 0;
 let cacheRequests = 0;
+let feedOptionRequests = 0;
+let feedOptionShouldFail = false;
 let completeFirst;
 const summaryCalls = new Map();
 global.fetch = (url, options) => {
@@ -218,11 +251,16 @@ global.fetch = (url, options) => {
 		assert.equal(body.get('_csrf'), 'csrf-test');
 		return Promise.resolve({ ok: true, json: async () => ({ cached: true, source: 'article', summary: 'Automatically restored summary' }) });
 	}
-	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=unread_ids') {
+	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=set_feed_auto_summarize') {
+		feedOptionRequests++;
 		const body = new URLSearchParams(options.body);
 		assert.equal(body.get('feed_id'), '77');
 		assert.equal(body.get('_csrf'), 'csrf-test');
-		return Promise.resolve({ ok: true, json: async () => ({ ids: ['101', '404'] }) });
+		if (feedOptionShouldFail) {
+			return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'Failed to save feed option.' }) });
+		}
+		const enabled = body.get('enabled') === '1';
+		return Promise.resolve({ ok: true, json: async () => ({ feedId: 77, enabled, autoSummarizeFeeds: enabled ? [77] : [] }) });
 	}
 	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=models') {
 		modelRequests++;
@@ -253,6 +291,7 @@ global.fetch = (url, options) => {
 
 require(path.join(__dirname, '..', 'static', 'fetchandsummarize.js'));
 require(path.join(__dirname, '..', 'static', 'fetchandsummarize-configure.js'));
+require(path.join(__dirname, '..', 'static', 'fetchandsummarize-feed.js'));
 
 async function run() {
 	const providerChange = providerControl.listeners.get('change');
@@ -291,13 +330,9 @@ async function run() {
 	const button202 = entries[1].querySelector('.fetchandsummarize-button');
 	assert.ok(button101 && button202, 'controls should be inserted into multiple entries');
 	assert.equal(button101.textContent, 'F&S');
-	const feedToolbar = stream.children[0];
-	const unreadButton = feedToolbar.querySelector('.fetchandsummarize-unread');
-	assert.ok(feedToolbar.className.includes('fetchandsummarize-feed-toolbar'), 'the unread action should be clearly placed above the article list');
-	assert.equal(stream.children[1], firstDateSeparator, 'the toolbar should precede the first date line');
-	assert.ok(unreadButton && feedToolbar.children[1] === unreadButton);
-	assert.equal(unreadButton.textContent, 'F&S Unread');
-	assert.equal(button101.textContent, 'F&S');
+	assert.equal(stream.children[0], firstDateSeparator, 'no F&S Unread toolbar should be inserted above the stream');
+	assert.equal(stream.querySelector('.fetchandsummarize-feed-toolbar'), null, 'feed toolbar must not be injected');
+	assert.equal(stream.querySelector('.fetchandsummarize-unread'), null, 'unread button must not be injected');
 	assert.equal(button101.dataset.entryId, '101');
 	assert.ok(entries[1].children[0].className.includes('fetchandsummarize-toolbar'), 'entries without a standard header need a fallback toolbar');
 	assert.equal(document.getElementById('fetchandsummarize-result-101').attributes.role, 'status');
@@ -337,10 +372,6 @@ async function run() {
 	await click({ target: entries[3].querySelector('.fetchandsummarize-button'), preventDefault() {} });
 	assert.equal(document.getElementById('fetchandsummarize-result-404').textContent, 'Summary source: text provided in the feed item.\n\nRSS excerpt summary');
 	assert.equal(document.getElementById('fetchandsummarize-result-404').children[0].tagName, 'strong');
-	await click({ target: unreadButton, preventDefault() {} });
-	assert.equal(document.getElementById('fetchandsummarize-unread-status-77').textContent, 'Summarized 2 unread items.');
-	assert.equal(document.getElementById('fetchandsummarize-result-101').textContent, 'Summary source: article fetched from the publisher\'s server.\n\nCached article summary');
-	assert.equal(document.getElementById('fetchandsummarize-result-101').children.length, 2, 'rerendering must replace the previous summary');
 	entries.push(new Entry('flux_505'));
 	stream.append(entries[4]);
 	bodyHandlers.get('freshrss:load-more')();
@@ -354,12 +385,53 @@ async function run() {
 	await openArticle({ target: entries[4] });
 	assert.equal(cacheRequests, 1, 'cached summary lookup should happen once per opened entry');
 
+	// Feed auto-summarize option injection tests
+	assert.equal(feedUpdate.children.length, 2, 'feed options section should be injected outside form');
+	assert.equal(feedUpdate.children[0], feedUpdateForm);
+	const feedSection = feedUpdate.children[1];
+	assert.ok(feedSection.className.includes('fetchandsummarize-feed-options'));
+	assert.ok(feedSection.querySelector('.fetchandsummarize-feed-warning'), 'cost warning banner must be present');
+	const toggle = document.getElementById('fas-auto-summarize-feed-77');
+	const feedStatus = document.getElementById('fas-auto-summarize-status-77');
+	assert.ok(toggle && feedStatus);
+	assert.equal(toggle.checked, false);
+
+	// Cancel confirmation on enable
+	confirmResult = false;
+	toggle.checked = true;
+	await toggle.listeners.get('change')();
+	assert.equal(confirmCalls, 1);
+	assert.equal(toggle.checked, false, 'declining confirmation must revert checkbox');
+	assert.equal(feedOptionRequests, 0, 'declining confirmation must not send request');
+
+	// Accept confirmation on enable
+	confirmResult = true;
+	toggle.checked = true;
+	await toggle.listeners.get('change')();
+	assert.equal(confirmCalls, 2);
+	assert.equal(feedOptionRequests, 1);
+	assert.equal(toggle.checked, true);
+	assert.deepEqual(window.context.extensions.fetch_and_summarize.autoSummarizeFeeds, [77]);
+	assert.equal(feedStatus.textContent, 'Enabled.');
+
+	// AJAX error reverts checkbox
+	feedOptionShouldFail = true;
+	toggle.checked = false;
+	await toggle.listeners.get('change')();
+	assert.equal(feedOptionRequests, 2);
+	assert.equal(toggle.checked, true, 'error on save must revert checkbox state');
+	assert.equal(feedStatus.attributes.role, 'alert');
+	assert.equal(feedStatus.textContent, 'Failed to save feed option.');
+
 	const css = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize.css'), 'utf8');
 	assert.match(css, /@media\s*\(max-width:\s*600px\)/, 'mobile layout rules should be present');
 	assert.match(css, /word-break:\s*break-word/);
+	assert.doesNotMatch(css, /\.fetchandsummarize-unread\b/, 'unread toolbar CSS should be removed');
 	const js = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize.js'), 'utf8');
 	assert.doesNotMatch(js, /\.innerHTML\s*=/, 'untrusted summary output must not use innerHTML');
-	console.log('PASS frontend multi-entry, duplicate-click, accessibility, text-only, error, and mobile checks');
+	const feedJs = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize-feed.js'), 'utf8');
+	assert.doesNotMatch(feedJs, /\.innerHTML\s*=/, 'feed options script must not use innerHTML');
+	console.log('PASS frontend multi-entry, duplicate-click, accessibility, text-only, error, feed-option, and mobile checks');
 }
 
 run().catch((error) => {

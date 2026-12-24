@@ -5,6 +5,8 @@ namespace FetchAndSummarize;
 
 final class Settings {
 	public const DEFAULT_PROMPT = 'Summarize the article in this feed item. Fetch and analyze the linked article, ignoring unrelated content on the source page. If fetch fails use the article text included in the feed item as the source for your summary. If the selected source contains fewer than 350 words, report that and stop without summarizing. Otherwise, provide an approximately 200-word summary.';
+	public const DEFAULT_AUTO_SUMMARIZE_LIMIT = 10;
+	public const MAX_AUTO_SUMMARIZE_LIMIT = 1000;
 
 	/** @var array<string,string> */
 	public const DEFAULT_URLS = [
@@ -89,6 +91,47 @@ final class Settings {
 			return '';
 		}
 		return self::updateApiKey('', $savedKey, false);
+	}
+
+	public static function validateAutoSummarizeLimit(string $value): int {
+		$trimmed = trim($value);
+		if ($trimmed === '') {
+			return self::DEFAULT_AUTO_SUMMARIZE_LIMIT;
+		}
+		if (!preg_match('/^\d+$/D', $trimmed)) {
+			throw new \InvalidArgumentException('Enter an auto-summarize limit between 0 and 1,000.');
+		}
+		$limit = filter_var($trimmed, FILTER_VALIDATE_INT, [
+			'options' => ['min_range' => 0, 'max_range' => self::MAX_AUTO_SUMMARIZE_LIMIT],
+		]);
+		if ($limit === false) {
+			throw new \InvalidArgumentException('Enter an auto-summarize limit between 0 and 1,000.');
+		}
+		return $limit;
+	}
+
+	/** @return list<int> */
+	public static function normalizeFeedIds(mixed $raw): array {
+		if (!is_array($raw)) {
+			return [];
+		}
+		$ids = [];
+		foreach ($raw as $value) {
+			if (is_int($value)) {
+				$id = $value;
+			} elseif (is_string($value) && preg_match('/^\d+$/D', $value)) {
+				$filtered = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+				$id = $filtered === false ? 0 : $filtered;
+			} else {
+				continue;
+			}
+			if ($id > 0) {
+				$ids[$id] = $id;
+			}
+		}
+		$normalized = array_values($ids);
+		sort($normalized, SORT_NUMERIC);
+		return $normalized;
 	}
 
 	public static function prompt(string $prompt): string {

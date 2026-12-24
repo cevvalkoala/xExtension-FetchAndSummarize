@@ -6,17 +6,6 @@
 	margin-block: 0.5rem;
 }
 
-.fetchandsummarize-feed-toolbar {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 0.5rem;
-}
-
-.fetchandsummarize-feed-toolbar .fetchandsummarize-unread {
-	margin-inline-start: auto;
-}
-
 .fetchandsummarize-button {
 	max-width: 100%;
 }
@@ -28,17 +17,26 @@
 	align-items: center;
 }
 
-.fetchandsummarize-unread {
-	white-space: nowrap;
+.fetchandsummarize-feed-options {
+	margin: 1rem 0;
+	padding: 0.75rem 1rem;
+	border-inline-start: 3px solid var(--primary-color, #536b8e);
+	background: var(--background-color, rgba(127, 127, 127, 0.08));
 }
 
-.fetchandsummarize-unread-status {
-	display: block;
-	flex-basis: 100%;
-	max-width: 22rem;
-	font-size: 0.85em;
-	white-space: normal;
-	word-break: break-word;
+.fetchandsummarize-feed-options h3 {
+	margin-top: 0;
+}
+
+.fetchandsummarize-feed-warning {
+	margin: 0.5rem 0;
+	padding: 0.5rem 0.75rem;
+}
+
+.fetchandsummarize-separator {
+	margin: 0.75rem 0;
+	border: 0;
+	border-top: 1px solid rgba(127, 127, 127, 0.35);
 }
 
 .fetchandsummarize-result {

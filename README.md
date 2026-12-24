@@ -1,6 +1,6 @@
 # Fetch and Summarize
 
-A per-user FreshRSS extension that fetches each article's original web page, extracts its text, and requests an AI summary. If a publisher blocks server-side fetching, the extension can fall back to the text included in the FreshRSS feed entry; this may be only an excerpt. It does not save article HTML or extracted text. Summaries are cached per user and rendered as plain text in the article stream.
+A per-user FreshRSS extension that fetches each article's original web page, extracts its text, and requests an AI summary. If a publisher blocks server-side fetching, the extension can fall back to the text included in the FreshRSS feed entry; this may be only an excerpt. It does not save raw article HTML or extracted article text. Manual summaries created via the **F&S** button are cached per user until the article is marked as read (or deleted), while optional per-feed automatic summaries are generated asynchronously by a CLI worker and prepended to stored entry content so mobile RSS apps (Capy Reader, FeedMe, etc.) receive them via FreshRSS APIs.
 
 ## This extension is built completely via AI.
 I don't know much about FreshRSS extensions and I'm just a novice with PHP. So, I won't claim that I thoroughly understand how it works. But I tested it on my personal single-user FreshRSS setup for weeks without issues.
@@ -36,9 +36,31 @@ sudo chown -R www-data:www-data xExtension-FetchAndSummarize
 4. Select a provider, set the API URL, enter the API key if required.
 5. Click **Load models**. The models provided by your provider (or Ollama setup) will be listed in the box. Choose the one you like. Click **Save**.
 6. Open the normal article stream and use **F&S** on an article.
-7. Use **F&S Unread** beside the selected feed name to summarize all unread entries in that feed. The batch processes every unread item; it does not stop at the cache limit.
+7. Optionally, open a feed's manage/options page (or the subscription drawer) and enable **Automatically summarize new unread items in this feed**. Existing unread entries are not queued; only newly received unread items are queued.
 
-The summary action accepts only a FreshRSS entry ID and looks up its link in the current user's entry store. The **F&S Unread** action accepts a feed ID and queries unread entry IDs from that same user's store. Neither action accepts article URLs from the browser. The configuration page can clear the current user's saved summaries; save any settings changes first. Summaries already displayed in open tabs remain until reloaded, and requests in progress may repopulate the cache.
+The **F&S Unread** batch toolbar has been removed in version 2.0.0 in favor of per-feed automatic summarization backed by an async queue.
+
+The summary action accepts only a FreshRSS entry ID and looks up its link in the current user's entry store. The feed-option action accepts only a positive feed ID and enabled flag (`1` or `0`), verifying the feed belongs to the current user. Neither action accepts article URLs from the browser. The configuration page can clear the current user's saved manual summary cache; save any settings changes first. Summaries already displayed in open tabs remain until reloaded, and requests in progress may repopulate the cache.
+
+### 3. Schedule the auto-summarize queue worker (required for per-feed auto-summarization)
+
+Feed refreshes never call the AI provider directly. During `entry_before_add`, opted-in feeds only enqueue `(feed_id, guid)` into a locked, atomic per-user queue (`auto_queue.json`). This prevents slow AI calls from stalling feed refreshes, sticking feed locks, or leaving uncommitted entries behind.
+
+Schedule `cli/process-queue.php` via cron **as the same OS user that runs FreshRSS** (for example, `www-data`) so `auto_queue.json`, lock files, and SQLite databases (if used) stay writable by both web and CLI processes:
+
+```cron
+* * * * * www-data php /path/to/FreshRSS/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=<username> --max-items=10 --max-seconds=300
+```
+
+Options:
+- `--user=<username>` (required): FreshRSS username whose queue to process.
+- `--freshrss-path=<dir>` (optional): FreshRSS installation root; defaults to three directories above `cli/process-queue.php`.
+- `--max-items=<n>` (optional, default `0` = unlimited): maximum items attempted per invocation.
+- `--max-seconds=<n>` (optional, default `0` = unlimited): wall-clock budget checked between items.
+
+Overlapping cron invocations exit cleanly via `auto_worker.lock`. If provider settings or the API key are missing/invalid, the worker logs a safe warning and exits without dropping queued items.
+
+**Mobile app first-sync timing:** Because summaries are generated asynchronously after ingestion, if Capy Reader, FeedMe, or another client syncs a brand-new item *before* `cli/process-queue.php` finishes summarizing it, that client may keep its locally cached un-summarized copy (depending on whether it re-fetches entries whose `lastModified` timestamp changed). Running the worker frequently (for example, every 1–2 minutes) reduces this window.
 
 ## Provider settings
 
@@ -58,7 +80,9 @@ When FreshRSS runs in a container, `127.0.0.1` addresses that container, not the
 
 ## Configuration and privacy
 
-Provider, model, API URL, prompt, and key are stored in the current user's FreshRSS configuration. The key field is always blank after saving; leaving it blank preserves the saved key only while the provider and API URL remain unchanged. Changing provider or URL clears the old key to prevent forwarding it to another endpoint. **Clear the saved API key** removes it explicitly. The per-user summary cache contains entry IDs, summaries, source labels, and non-reversible signatures; it does not contain API keys or article text. The cache is capped at 300 entries and 3 MB, evicting the oldest summaries when new entries exceed either limit. If an unread-feed batch contains more summaries than the cache can hold, the oldest results are evicted as the batch continues; requesting an evicted result later may generate it again. Protect the data directory and backups with host filesystem permissions. Use HTTPS for FreshRSS and handle backups as sensitive data.
+Provider, model, API URL, prompt, key, opted-in feed IDs (`auto_summarize_feeds`), and the per-feed-per-refresh enqueue cap (`auto_summarize_limit`, default `10`, range `0–1000`, `0` = unlimited) are stored in the current user's FreshRSS configuration. **AI cost warning:** enabling auto-summarization on a high-volume feed queues every newly received unread item (up to `auto_summarize_limit` per refresh) and can incur significant API costs. The key field is always blank after saving; leaving it blank preserves the saved key only while the provider and API URL remain unchanged. Changing provider or URL clears the old key to prevent forwarding it to another endpoint. **Clear the saved API key** removes it explicitly.
+
+The per-user manual summary cache (`summaries.json`) contains entry IDs, summaries, source labels, and non-reversible signatures; it does not contain API keys or article text. It has no entry or byte cap: manual summaries remain cached while entries are unread and are removed when entries are marked read (via FreshRSS's `entries_read` hook for single/direct reads, and during `freshrss_user_maintenance` for bulk mark-read actions or deleted entries). Auto-summarized entries are stored directly in FreshRSS's entry `content` with escaped semantic HTML (`<div>`, `<p>`, `<strong>`, `<br />`, `<hr />`) and never persist raw model HTML. The worker passes `is_read => null` and `is_favorite => null` to `EntryDAO::updateEntry()` so any read/star actions taken while an AI request was in flight are preserved. The queue file (`auto_queue.json`) contains only `(feed_id, guid, queued_at, attempts)`. Protect the data directory and backups with host filesystem permissions. Use HTTPS for FreshRSS and handle backups as sensitive data.
 
 With hosted providers, extracted article text and the custom prompt are sent to that third party. Ollama can keep model processing on your own server, subject to its network configuration. Review each provider's privacy terms before use.
 
@@ -66,7 +90,7 @@ Article fetching is restricted to HTTP(S) public-routable destinations. Every re
 
 Custom provider URLs, especially Ollama URLs, are server-side network destinations. Only trusted FreshRSS users should be permitted to configure them. On multi-user installations, restrict who can enable/configure this extension and apply outbound firewall controls; per-user settings alone do not make custom endpoints safe for untrusted users.
 
-Fetched pages, feed excerpts, and model responses are treated as untrusted data. Article or feed text is sent as plain text with an explicit untrusted-data instruction; feed-provided text is identified to the model as potentially incomplete. Model output is inserted with text-only DOM APIs. Article HTML and extracted article/feed text are not persisted. JavaScript-rendered, paywalled, anti-bot-protected, or otherwise inaccessible pages may only provide the shorter text available in the feed, or may not yield usable text at all.
+Fetched pages, feed excerpts, and model responses are treated as untrusted data. Article or feed text is sent as plain text with an explicit untrusted-data instruction; feed-provided text is identified to the model as potentially incomplete. Manual summary output is inserted with text-only DOM APIs; auto-summarized output prepended to entry content is escaped with `htmlspecialchars()`. Raw article HTML and extracted article/feed text are not persisted. JavaScript-rendered, paywalled, anti-bot-protected, or otherwise inaccessible pages may only provide the shorter text available in the feed, or may not yield usable text at all.
 
 ## Timeouts and limits
 
