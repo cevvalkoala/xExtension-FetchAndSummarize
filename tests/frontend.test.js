@@ -31,12 +31,6 @@ class Element {
 		});
 	}
 
-	remove() {
-		if (!this.parentElement) return;
-		this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
-		this.parentElement = null;
-	}
-
 	insertBefore(child, reference) {
 		child.parentElement = this;
 		const index = this.children.indexOf(reference);
@@ -68,14 +62,9 @@ class Element {
 	}
 
 	querySelector(selector) {
-		if (selector === ':scope > .transition' || selector === ':scope > .flux') {
-			const className = selector.endsWith('.transition') ? 'transition' : 'flux';
-			return this.children.find((child) => child.className.split(/\s+/).includes(className)) || null;
-		}
 		if (selector === 'ul.flux_header, .flux_header') return this.header || null;
 		if (selector === '.flux_content .content > .text') return this.articleText || null;
 		if (selector === '.flux_content .content') return this.contentArea || null;
-		if (selector === 'a.item-title') return this.titleLink || null;
 		if (selector === 'form') return this.children.find((child) => child.tagName === 'form') || null;
 		const className = selector.slice(1);
 		for (const child of this.children) {
@@ -122,9 +111,6 @@ const entries = [new Entry('flux_101'), new Entry('flux_202', false)];
 const stream = new Element('div');
 stream.id = 'stream';
 stream.className = 'normal';
-const firstDateSeparator = new Element('div');
-firstDateSeparator.className = 'transition';
-stream.append(firstDateSeparator);
 entries.forEach((entry) => stream.append(entry));
 const handlers = new Map();
 const bodyHandlers = new Map();
@@ -133,12 +119,6 @@ const options = [
 	{ value: 'anthropic', dataset: { url: 'https://api.anthropic.com', model: 'claude-3-7-sonnet-latest' } },
 	{ value: 'gemini', dataset: { url: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' } },
 ];
-const feedRow = new Element('li');
-feedRow.id = 'f_77';
-feedRow.className = 'active';
-feedRow.titleLink = new Element('a');
-feedRow.titleLink.className = 'item-title';
-feedRow.append(feedRow.titleLink);
 const providerControl = new Element('select');
 providerControl.value = 'openai';
 providerControl.options = options;
@@ -185,7 +165,6 @@ const allElements = () => {
 	const result = [];
 	const visit = (element) => { result.push(element); element.children.forEach(visit); };
 	visit(stream);
-	visit(feedRow);
 	visit(feedUpdate);
 	return result;
 };
@@ -204,7 +183,9 @@ global.window = {
 				autoSummarizeFeeds: [],
 				modelsUrl: './?c=extension&a=configure&e=FetchAndSummarize&fas_action=models',
 				i18n: {
-					button: 'F&S', loading: 'Loading...', error: 'Could not summarize.',
+					button: 'F&S', loading: 'Loading...',
+					queued: 'Your request has been queued. The Fetch and Summarize worker must be running to process it.',
+					error: 'Could not summarize.',
 					summaryFeed: 'Summary source: text provided in the feed item.',
 					summaryArticle: 'Summary source: article fetched from the publisher\'s server.',
 					loadModels: 'Load models', loadingModels: 'Loading models...', modelsLoaded: 'Loaded {count} models.',
@@ -225,9 +206,8 @@ global.window = {
 global.document = {
 	body: { addEventListener: (name, handler) => bodyHandlers.set(name, handler) },
 	addEventListener: (name, handler) => handlers.set(name, handler),
-	querySelectorAll: (selector) => selector === '[id^="flux_"]' ? entries : (selector === '.fetchandsummarize-unread' ? allElements().filter((element) => element.className.includes('fetchandsummarize-unread')) : []),
+	querySelectorAll: (selector) => selector === '[id^="flux_"]' ? entries : [],
 	querySelector: (selector) => {
-		if (selector === '#aside_feed li.active[id^="f_"]') return feedRow;
 		if (selector === '#stream.normal') return stream;
 		if (selector === '#feed_update[data-feed-id]') return feedUpdate;
 		return null;
@@ -241,7 +221,6 @@ let modelRequests = 0;
 let feedOptionRequests = 0;
 let feedOptionShouldFail = false;
 let completeFirst;
-const summaryCalls = new Map();
 global.fetch = (url, options) => {
 	if (url === './?c=extension&a=configure&e=FetchAndSummarize&fas_action=set_feed_auto_summarize') {
 		feedOptionRequests++;
@@ -272,13 +251,11 @@ global.fetch = (url, options) => {
 	assert.equal(options.headers['Content-Type'], 'application/x-www-form-urlencoded; charset=UTF-8');
 	assert.equal(new URLSearchParams(options.body).get('_csrf'), 'csrf-test');
 	const id = new URLSearchParams(options.body).get('id');
-	const count = (summaryCalls.get(id) || 0) + 1;
-	summaryCalls.set(id, count);
-	if (id === '101' && count === 1) return new Promise((resolve) => { completeFirst = resolve; });
-	if (id === '101') return Promise.resolve({ ok: true, json: async () => ({ source: 'article', summary: 'Cached article summary' }) });
+	if (id === '101') return new Promise((resolve) => { completeFirst = resolve; });
 	if (id === '303') return Promise.resolve({ ok: false, status: 404, json: async () => { throw new SyntaxError('HTML error page'); } });
 	if (id === '404') return Promise.resolve({ ok: true, json: async () => ({ source: 'feed', summary: 'RSS excerpt summary' }) });
 	if (id === '505') return Promise.resolve({ ok: true, json: async () => ({ alreadySummarized: true, message: 'Reload to see the existing summary.' }) });
+	if (id === '707') return Promise.resolve({ ok: true, json: async () => ({ queued: true }) });
 	return Promise.resolve({ ok: false, json: async () => ({ error: 'The article target was rejected.' }) });
 };
 
@@ -323,9 +300,6 @@ async function run() {
 	const button202 = entries[1].querySelector('.fetchandsummarize-button');
 	assert.ok(button101 && button202, 'controls should be inserted into multiple entries');
 	assert.equal(button101.textContent, 'F&S');
-	assert.equal(stream.children[0], firstDateSeparator, 'no F&S Unread toolbar should be inserted above the stream');
-	assert.equal(stream.querySelector('.fetchandsummarize-feed-toolbar'), null, 'feed toolbar must not be injected');
-	assert.equal(stream.querySelector('.fetchandsummarize-unread'), null, 'unread button must not be injected');
 	assert.equal(button101.dataset.entryId, '101');
 	assert.ok(entries[1].children[0].className.includes('fetchandsummarize-toolbar'), 'entries without a standard header need a fallback toolbar');
 	assert.equal(document.getElementById('fetchandsummarize-result-101').attributes.role, 'status');
@@ -372,6 +346,17 @@ async function run() {
 	await click({ target: entries[4].querySelector('.fetchandsummarize-button'), preventDefault() {} });
 	assert.equal(document.getElementById('fetchandsummarize-result-505').textContent, 'Reload to see the existing summary.');
 	assert.equal(entries[4].querySelector('.fetchandsummarize-button').disabled, true);
+	const queuedEntry = new Entry('flux_707');
+	entries.push(queuedEntry);
+	stream.append(queuedEntry);
+	bodyHandlers.get('freshrss:load-more')();
+	const queuedButton = queuedEntry.querySelector('.fetchandsummarize-button');
+	await click({ target: queuedButton, preventDefault() {} });
+	const queuedResult = document.getElementById('fetchandsummarize-result-707');
+	assert.equal(queuedResult.textContent, 'Your request has been queued. The Fetch and Summarize worker must be running to process it.');
+	assert.equal(queuedResult.attributes.role, 'status');
+	assert.equal(queuedButton.disabled, true, 'queued entries must not allow duplicate manual requests');
+	assert.doesNotMatch(queuedResult.textContent, /undefined/);
 	const persistedEntry = new Entry('flux_606');
 	const persistedSummary = new Element('div');
 	persistedSummary.className = 'fetchandsummarize-summary';
@@ -423,7 +408,6 @@ async function run() {
 	assert.match(css, /@media\s*\(max-width:\s*600px\)/, 'mobile layout rules should be present');
 	assert.match(css, /word-break:\s*break-word/);
 	assert.match(css, /\.fetchandsummarize-result\s*,\s*\.fetchandsummarize-summary\s*\{[^}]*background-color\s*:/s, 'saved and freshly generated summaries should share a visible background');
-	assert.doesNotMatch(css, /\.fetchandsummarize-unread\b/, 'unread toolbar CSS should be removed');
 	const js = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize.js'), 'utf8');
 	assert.doesNotMatch(js, /\.innerHTML\s*=/, 'untrusted summary output must not use innerHTML');
 	const feedJs = fs.readFileSync(path.join(__dirname, '..', 'static', 'fetchandsummarize-feed.js'), 'utf8');

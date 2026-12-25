@@ -2,6 +2,12 @@
 declare(strict_types=1);
 
 if (PHP_SAPI === 'cli-server') {
+	$gate = getenv('FAS_TEST_PROVIDER_GATE');
+	if (is_string($gate) && is_file($gate . '.wait')) {
+		file_put_contents($gate . '.started', '1');
+		$deadline = microtime(true) + 10;
+		while (is_file($gate . '.wait') && microtime(true) < $deadline) usleep(20000);
+	}
 	header('Content-Type: application/json');
 	echo json_encode(['message' => ['content' => '<script>alert(1)</script> saved summary'], 'done_reason' => 'stop']);
 	return;
@@ -10,17 +16,11 @@ if (PHP_SAPI === 'cli-server') {
 final class FreshRSS_TestUserConfiguration {
 	public array $extensions = [
 		'FetchAndSummarize' => [
-			'provider' => 'openai',
-			'model' => 'gpt-4o-mini',
-			'api_url' => 'https://api.openai.com/v1',
-			'prompt' => '',
-			'api_key' => 'secret',
 			'auto_summarize_feeds' => [12],
 		],
 	];
-	public bool $saved = false;
 	public function _attribute(string $name, mixed $value): void { $this->$name = $value; }
-	public function save(): void { $this->saved = true; }
+	public function save(): void {}
 }
 final class FreshRSS_Context {
 	public static FreshRSS_TestUserConfiguration $conf;
@@ -28,10 +28,10 @@ final class FreshRSS_Context {
 }
 final class FreshRSS_Auth {
 	public static function hasAccess(): bool { return ($GLOBALS['fas_case'] ?? '') !== 'unauthorized'; }
-	public static function isCsrfOk(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['bad-csrf', 'models-bad-csrf', 'feed-option-bad-csrf'], true); }
+	public static function isCsrfOk(): bool { return ($GLOBALS['fas_case'] ?? '') !== 'bad-csrf'; }
 }
 final class Minz_Request {
-	public static function isPost(): bool { return !in_array($GLOBALS['fas_case'] ?? '', ['get', 'models-get', 'feed-option-get'], true); }
+	public static function isPost(): bool { return ($GLOBALS['fas_case'] ?? '') !== 'get'; }
 	public static function paramString(string $name, bool $plaintext = false): string {
 		$case = $GLOBALS['fas_case'] ?? '';
 		if ($name === 'id') return $case === 'invalid-id' ? '1/not-an-id' : '12345678901234567890';
@@ -58,7 +58,8 @@ final class Minz_Request {
 }
 final class FreshRSS_TestEntry {
 	public function __construct(private bool $read, private string $link = 'http://127.0.0.1/blocked', private string $content = '<p>body</p>', private string $hash = 'feed-hash') {}
-	public function isRead(): bool { return $this->read; }
+	public function feedId(): int { return 77; }
+	public function guid(): string { return 'article-guid'; }
 	public function link(): string { return $this->link; }
 	public function content(bool $raw = false): string { return $this->content; }
 	public function hash(): string { return $this->hash; }
@@ -76,7 +77,7 @@ final class FreshRSS_Factory {
 					$content = ($case === 'persist-already' || ($second && $case === 'persist-concurrent'))
 						? '<div class="fetchandsummarize-summary"><p>Existing</p></div><hr class="fetchandsummarize-separator" /><p>body</p>'
 						: '<p>Original feed content</p>';
-					return new FreshRSS_TestEntry($case === 'persist-read', 'http://127.0.0.1/blocked', $content, $second && $case === 'persist-changed' ? 'changed-hash' : 'feed-hash');
+					return new FreshRSS_TestEntry(in_array($case, ['persist-read', 'persist-queued'], true), 'http://127.0.0.1/blocked', $content, $second && $case === 'persist-changed' ? 'changed-hash' : 'feed-hash');
 				}
 				return null;
 			}
@@ -103,9 +104,7 @@ function invalidateHttpCache(): void { $GLOBALS['fas_invalidated'] = true; }
 final class FetchAndSummarizeExtension {
 	public function getName(): string { return 'FetchAndSummarize'; }
 	public function getAutoQueue(): object {
-		return new class {
-			public function withSummaryWriteLock(callable $callback): mixed { return $callback(); }
-		};
+		return new FetchAndSummarize\AutoQueue((string)getenv('FAS_TEST_QUEUE_DIR'));
 	}
 	public function getSetting(string $key, string $default = ''): string {
 		if (str_starts_with($GLOBALS['fas_case'] ?? '', 'persist-')) {

@@ -5,6 +5,7 @@ return [
 	'fetch_and_summarize' => [
 		'button' => 'F&S',
 		'loading' => 'Fetching article and creating summary...',
+		'queued' => 'Your request is queued. The scheduled Fetch and Summarize worker will process it; reload the article afterwards to see the summary.',
 		'error' => 'The summary could not be created. Check the extension settings and try again.',
 		'already_summarized' => 'This article already has a summary. Reload the article to see it.',
 		'summary_source_feed' => 'Summary source: text provided in the feed item.',
@@ -35,7 +36,7 @@ return [
 			'prompt_help' => 'Leave blank to use the default prompt. Article text is separately identified as untrusted data.',
 			'auto_summarize_limit' => 'Auto-summarize limit per feed per refresh',
 			'auto_summarize_limit_help' => 'Maximum number of newly received unread items queued per opted-in feed during a single refresh (0–1000; 0 = unlimited). Higher limits can increase AI API costs.',
-			'queue_pending' => 'Pending auto-summarize queue items: {count}',
+			'queue_pending' => 'Pending summary queue items: {count}',
 			'load_models' => 'Load models',
 			'loading_models' => 'Loading models...',
 			'models_loaded' => 'Loaded {count} models. Choose one from the suggestions or enter a model name.',

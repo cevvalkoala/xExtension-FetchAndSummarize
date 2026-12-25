@@ -21,7 +21,7 @@ The extension downloads the original web page and summarizes that. If the websit
 
 ## Installation
 
-There are two parts. **Part 1** gives you the F&S button. **Part 2** is only needed for automatic summaries.
+There are two parts. **Part 1** gives you the F&S button. **Part 2** runs the background queue used by overlapping button requests and optional automatic summaries.
 
 First, find out how your FreshRSS runs, and follow the matching instructions:
 
@@ -72,13 +72,13 @@ When you are done, this file should exist:
 
 Go back to your articles and click **F&S** on one of them. The summary appears above the article text, usually within a minute.
 
-**That's it.** If you don't want automatic summaries, you can stop here.
+**That's it** for summarizing one article at a time. If you click F&S again while a summary is in progress, or while other articles are already waiting, the new request joins the background queue. Set up the worker in Part 2 to process queued requests, even if you do not enable automatic summaries.
 
-### Part 2: Automatic summaries (optional)
+### Part 2: Background queue and automatic summaries
 
 > **This can cost money.** Every new article in the feeds you choose is sent to your AI provider. Start with one quiet feed.
 
-New articles are first put on a waiting list. A small program, the *worker*, then summarizes them one by one. You need to tell your server to run that worker regularly. The standard tool for that is called **cron**.
+Overlapping F&S button requests and new articles from opted-in feeds are put on a waiting list. A small program, the *worker*, summarizes them one by one. You need to tell your server to run that worker regularly. The standard tool for that is called **cron**. Queued button requests work for read articles and do not require a feed to be opted in.
 
 #### Step 1. Test the worker by hand
 
@@ -134,15 +134,17 @@ In `nano`, save with **Ctrl+O**, **Enter**, and exit with **Ctrl+X**.
 
 The five stars mean "every minute". They only work inside this file: don't type that line directly into the terminal. It is safe to run the worker every minute. If the previous run is still busy, the new one simply stops.
 
-If several people use your FreshRSS, add one line for each person who wants automatic summaries.
+If several people use your FreshRSS, add one line for each person who wants to use the background queue.
 
-#### Step 3. Choose your feeds
+#### Step 3. Choose feeds for automatic summaries (optional)
 
 1. In FreshRSS, open **Subscription management** and click the **gear icon** of a feed.
 2. Scroll down, below the feed's main settings, to **Fetch and Summarize**.
 3. Tick **Automatically summarize new unread items in this feed** and confirm. It saves immediately.
 
 Only articles that arrive **from now on** are summarized. For older ones, use the F&S button.
+
+Queued button requests take priority over waiting automatic jobs, while keeping their order relative to other button requests. A running worker checks for them after its current article. If the current task is a direct F&S request, the scheduled worker picks them up on its next run. A worker that reaches its configured item or time limit also leaves the rest for a later run. Reload the article to see its summary. If the worker is not scheduled or running, queued requests remain pending until it is run. As with automatic jobs, the worker retries failures up to three times.
 
 ## Updating
 
@@ -183,7 +185,7 @@ Log in to FreshRSS as that user and do Part 1, Steps 2 and 3.
 Open the extension's settings, check the provider, key, and model, and save. Waiting articles are not lost.
 
 **The worker always shows `processed=0`**
-Nothing is waiting. Check that the feed is switched on (Part 2, Step 3) and has received new unread articles since then. The extension's settings page shows how many are waiting.
+There may be nothing waiting, or the worker may have skipped queued articles that were read, already summarized, or no longer eligible for automatic summaries. The extension's settings page shows how many items are waiting. For automatic summaries, also check that the feed is switched on (Part 2, Step 3) and has received new unread articles since then.
 
 **Only some new articles were summarized**
 By default, at most 10 new articles per feed are queued each time feeds are refreshed. The others are skipped, not postponed. You can change this limit in the extension's settings; 0 means no limit.

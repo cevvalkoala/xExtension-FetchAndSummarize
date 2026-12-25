@@ -129,14 +129,43 @@ final class AjaxActions {
 				$extension->getSetting('prompt')
 			);
 			$config['api_key'] = $extension->getSetting('api_key');
-			$result = Summarizer::summarizeWithConfig($config, $entry->link(), $feedContent);
-			$label = _t($result['source'] === 'feed' ? 'ext.fetch_and_summarize.summary_source_feed' : 'ext.fetch_and_summarize.summary_source_article');
-			$saveStatus = $extension->getAutoQueue()->withSummaryWriteLock(static function () use ($dao, $id, $entry, $result, $label): string {
-				$fresh = $dao->searchById($id);
-				if ($fresh === null) return 'missing';
-				if ($fresh->hash() !== $entry->hash() || $fresh->link() !== $entry->link()) return 'changed';
-				return Summarizer::saveSummary($dao, $fresh, $result['summary'], $label, time()) ? 'saved' : 'existing';
-			});
+			if ($provider !== 'ollama' && trim($config['api_key']) === '') {
+				throw new \InvalidArgumentException('Save an API key in the extension settings before requesting a summary.');
+			}
+			$queue = $extension->getAutoQueue();
+			$enqueueManual = static function () use ($queue, $entry): void {
+				$feedId = (int)$entry->feedId();
+				$guid = $entry->guid();
+				if ($feedId < 1 || trim($guid) === '') {
+					throw new \RuntimeException('This article cannot be added to the summary queue.');
+				}
+				$queue->enqueue($feedId, $guid, time(), true);
+			};
+			$lock = $queue->acquireWorkerLock();
+			if ($lock === null) {
+				$enqueueManual();
+				self::respond(200, ['queued' => true]);
+			}
+			try {
+				$queued = $queue->count() > 0;
+				if ($queued) {
+					$enqueueManual();
+				} else {
+					$result = Summarizer::summarizeWithConfig($config, $entry->link(), $feedContent);
+					$label = _t($result['source'] === 'feed' ? 'ext.fetch_and_summarize.summary_source_feed' : 'ext.fetch_and_summarize.summary_source_article');
+					$saveStatus = $queue->withSummaryWriteLock(static function () use ($dao, $id, $entry, $result, $label): string {
+						$fresh = $dao->searchById($id);
+						if ($fresh === null) return 'missing';
+						if ($fresh->hash() !== $entry->hash() || $fresh->link() !== $entry->link()) return 'changed';
+						return Summarizer::saveSummary($dao, $fresh, $result['summary'], $label, time()) ? 'saved' : 'existing';
+					});
+				}
+			} finally {
+				$queue->releaseWorkerLock($lock);
+			}
+			if ($queued) {
+				self::respond(200, ['queued' => true]);
+			}
 			if ($saveStatus === 'missing') {
 				self::respond(404, ['error' => 'This article is no longer available in your FreshRSS account.']);
 			}

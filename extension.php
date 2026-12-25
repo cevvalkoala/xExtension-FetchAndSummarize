@@ -29,6 +29,7 @@ final class FetchAndSummarizeExtension extends Minz_Extension {
 			'i18n' => [
 				'button' => _t('ext.fetch_and_summarize.button'),
 				'loading' => _t('ext.fetch_and_summarize.loading'),
+				'queued' => _t('ext.fetch_and_summarize.queued'),
 				'error' => _t('ext.fetch_and_summarize.error'),
 				'summaryFeed' => _t('ext.fetch_and_summarize.summary_source_feed'),
 				'summaryArticle' => _t('ext.fetch_and_summarize.summary_source_article'),

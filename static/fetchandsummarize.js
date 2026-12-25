@@ -100,7 +100,9 @@
 		let saved = false;
 		try {
 			const data = await postJson(settings.url, { id, _csrf: window.context.csrf }, settings.i18n.error);
-			if (data.alreadySummarized === true) {
+			if (data.queued === true) {
+				result.textContent = settings.i18n.queued;
+			} else if (data.alreadySummarized === true) {
 				result.textContent = data.message;
 			} else {
 				showSummary(id, data, settings);

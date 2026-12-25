@@ -84,20 +84,47 @@ final class QueueWorker {
 			$startTime = $clock();
 			$maxItems = max(0, $maxItems);
 			$maxSeconds = max(0, $maxSeconds);
-
+			$initialAutomatic = [];
 			foreach ($items as $item) {
+				if (!$item['manual']) $initialAutomatic[serialize([$item['feed_id'], $item['guid']])] = true;
+			}
+			$visited = [];
+
+			while (true) {
 				if ($maxItems > 0 && $stats['processed'] >= $maxItems) {
 					break;
 				}
 				if ($maxSeconds > 0 && ($clock() - $startTime) >= $maxSeconds) {
 					break;
 				}
+				// Re-read between jobs so a manual request arriving during an AI call can run next.
+				$items = $queue->snapshot();
+				$item = null;
+				foreach ($items as $candidate) {
+					$key = serialize([$candidate['feed_id'], $candidate['guid'], $candidate['manual']]);
+					if ($candidate['manual'] && !isset($visited[$key])) {
+						$item = $candidate;
+						break;
+					}
+				}
+				if ($item === null) {
+					foreach ($items as $candidate) {
+						$key = serialize([$candidate['feed_id'], $candidate['guid'], $candidate['manual']]);
+						$identity = serialize([$candidate['feed_id'], $candidate['guid']]);
+						if (!$candidate['manual'] && isset($initialAutomatic[$identity]) && !isset($visited[$key])) {
+							$item = $candidate;
+							break;
+						}
+					}
+				}
+				if ($item === null) break;
+				$visited[serialize([$item['feed_id'], $item['guid'], $item['manual']])] = true;
 
 				$feedId = $item['feed_id'];
 				$guid = $item['guid'];
-				$allowedFeedIds = $extension->getAutoSummarizeFeedIds();
-				if (!in_array($feedId, $allowedFeedIds, true)) {
-					$queue->remove($feedId, $guid);
+				$isManual = $item['manual'];
+				if (!$isManual && !in_array($feedId, $extension->getAutoSummarizeFeedIds(), true)) {
+					$queue->remove($feedId, $guid, false);
 					$stats['removed']++;
 					continue;
 				}
@@ -107,7 +134,7 @@ final class QueueWorker {
 					if (($clock() - $item['queued_at']) < AutoQueue::MISSING_GRACE_SECONDS) {
 						$stats['kept_missing']++;
 					} else {
-						$queue->remove($feedId, $guid);
+						$queue->remove($feedId, $guid, $isManual);
 						$stats['removed']++;
 					}
 					continue;
@@ -115,8 +142,9 @@ final class QueueWorker {
 
 				$feedContent = (string)$entry->content(false);
 				$link = trim((string)$entry->link());
-				if ($entry->isRead() || Summarizer::hasPrependedSummary($feedContent) || $link === '') {
-					$queue->remove($feedId, $guid);
+				$alreadySummarized = Summarizer::hasPrependedSummary($feedContent);
+				if ((!$isManual && $entry->isRead()) || $alreadySummarized || $link === '') {
+					$queue->remove($feedId, $guid, $alreadySummarized || $link === '' ? null : $isManual);
 					$stats['removed']++;
 					continue;
 				}
@@ -127,16 +155,16 @@ final class QueueWorker {
 				}
 				try {
 					$result = $summarizer($extension, $link, $feedContent);
-					$saved = $queue->withSummaryWriteLock(static function () use ($entryDao, $feedId, $guid, $entry, $result, $labelForSource, $clock): bool {
+					$saved = $queue->withSummaryWriteLock(static function () use ($entryDao, $feedId, $guid, $entry, $result, $labelForSource, $clock, $isManual): bool {
 						$fresh = $entryDao->searchByGuid($feedId, $guid);
-						if ($fresh === null || $fresh->isRead()) return false;
+						if ($fresh === null || (!$isManual && $fresh->isRead())) return false;
 						if ($fresh->hash() !== $entry->hash() || $fresh->link() !== $entry->link()) {
 							throw new \RuntimeException('The article changed while it was being summarized.');
 						}
 						return Summarizer::saveSummary($entryDao, $fresh, $result['summary'], $labelForSource($result['source']), $clock());
 					});
 					if ($saved) $stats['summarized']++;
-					$queue->remove($feedId, $guid);
+					$queue->remove($feedId, $guid, $saved ? null : $isManual);
 					if ($progress !== null) {
 						$progress('Finished article ' . $stats['processed'] . '.');
 					}
@@ -144,10 +172,10 @@ final class QueueWorker {
 					self::logWarning('FetchAndSummarize auto-summarize worker failed (' . get_class($e) . ').');
 					$nextAttempts = $item['attempts'] + 1;
 					if ($nextAttempts >= AutoQueue::MAX_ATTEMPTS) {
-						$queue->remove($feedId, $guid);
+						$queue->remove($feedId, $guid, $isManual);
 						$stats['removed']++;
 					} else {
-						$queue->updateItem($feedId, $guid, $nextAttempts);
+						$queue->updateItem($feedId, $guid, $nextAttempts, $isManual);
 						$stats['retried']++;
 					}
 					if ($progress !== null) {

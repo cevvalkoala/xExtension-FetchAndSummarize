@@ -127,7 +127,13 @@ register_shutdown_function(static function () use ($tempDir): void {
 		if (is_array($files)) {
 			foreach ($files as $file) {
 				if ($file !== '.' && $file !== '..') {
-					@unlink($tempDir . DIRECTORY_SEPARATOR . $file);
+					$path = $tempDir . DIRECTORY_SEPARATOR . $file;
+					if (is_dir($path)) {
+						foreach (glob($path . DIRECTORY_SEPARATOR . '*') ?: [] as $child) @unlink($child);
+						@rmdir($path);
+					} else {
+						@unlink($path);
+					}
 				}
 			}
 		}
@@ -142,6 +148,39 @@ require_once dirname(__DIR__) . '/extension.php';
 // 1. AutoQueue basic operations & deduplication
 $q = new AutoQueue($tempDir);
 $check($q->count() === 0, 'empty queue should have count 0');
+$queuePath = $tempDir . DIRECTORY_SEPARATOR . AutoQueue::QUEUE_FILE;
+file_put_contents($queuePath, '{broken json');
+try {
+	$q->enqueue(10, 'new', 1000, true);
+	throw new RuntimeException('corrupt queue should fail closed');
+} catch (RuntimeException $e) {
+	$check(str_contains($e->getMessage(), 'queue is invalid') && file_get_contents($queuePath) === '{broken json', 'corrupt queue must be preserved');
+}
+file_put_contents($queuePath, json_encode(['items' => [
+	['feed_id' => 10, 'guid' => 'auto-before', 'queued_at' => 800, 'attempts' => 0],
+	['feed_id' => 10, 'guid' => 'legacy', 'queued_at' => 900, 'attempts' => 2],
+]]));
+$check($q->snapshot()[1]['manual'] === false, 'legacy queue items must remain automatic');
+$check($q->enqueue(10, 'legacy', 1000, true), 'manual request should promote an existing auto job');
+$promotedItems = $q->snapshot();
+$promoted = $promotedItems[0];
+$check($promoted['guid'] === 'legacy' && $promoted['manual'] === true && $promoted['attempts'] === 0 && $promoted['queued_at'] === 900, 'promotion must move ahead of automatic jobs, preserve age, and reset retries');
+$check(array_column($promotedItems, 'guid') === ['legacy', 'auto-before'], 'promoted manual job must precede queued automatic jobs');
+$check(!$q->enqueue(10, 'legacy', 1001, true) && $q->count() === 2, 'repeated manual promotion must not duplicate a job');
+$q->remove(10, 'legacy', false);
+$q->updateItem(10, 'legacy', 3, false);
+$check($q->count() === 2 && $q->snapshot()[0]['attempts'] === 0, 'stale auto operations must not remove or mutate a promoted manual job');
+$q->remove(10, 'legacy', true);
+$q->remove(10, 'auto-before');
+$q->enqueue(10, 'auto-a', 1000);
+$q->enqueue(10, 'manual-a', 1001, true);
+$q->enqueue(10, 'auto-b', 1002);
+$q->enqueue(10, 'manual-b', 1003, true);
+$check(array_column($q->snapshot(), 'guid') === ['manual-a', 'manual-b', 'auto-a', 'auto-b'], 'new manual jobs must precede autos while retaining manual FIFO');
+$q->remove(10, 'manual-a');
+$q->remove(10, 'manual-b');
+$q->remove(10, 'auto-a');
+$q->remove(10, 'auto-b');
 $check($q->enqueue(10, 'g1', 1000) === true, 'first enqueue should succeed');
 $check($q->enqueue(10, 'g1', 1005) === false, 'duplicate enqueue should be ignored');
 $check($q->enqueue(10, 'g2', 1010) === true, 'second item enqueue should succeed');
@@ -358,5 +397,80 @@ $check($timeStats['processed'] === 1 && array_column($wq->snapshot(), 'guid') ==
 $dao->failUpdates = true;
 $saveStats = QueueWorker::run($ext, $dao, $wq, 0, 0, static fn (): array => ['summary' => 'ok', 'source' => 'article'], null, static fn (): int => $now);
 $check($saveStats['summarized'] === 0 && $saveStats['retried'] === 1 && $wq->snapshot()[0]['attempts'] === 1, 'failed save must be retried');
+
+// Manual jobs work for read articles and feeds that have not opted into automatic summaries.
+$wq->remove(10, 'time-1');
+$dao->failUpdates = false;
+$wq->enqueue(99, 'manual-read', $now, true);
+$wq->enqueue(99, 'manual-read-midflight', $now, true);
+$dao->put(new FreshRSS_Entry(99, 'manual-read', 'https://news.example/mr', '<p>read body</p>', true, true));
+$dao->put(new FreshRSS_Entry(99, 'manual-read-midflight', 'https://news.example/mm', '<p>body</p>', false));
+$manualStats = QueueWorker::run($ext, $dao, $wq, 0, 0, static function ($extension, string $link) use ($dao): array {
+	if (str_ends_with($link, '/mm')) $dao->searchByGuid(99, 'manual-read-midflight')->_isRead(true);
+	return ['summary' => 'manual result', 'source' => 'article'];
+}, null, static fn (): int => $now);
+$check($manualStats['summarized'] === 2 && $wq->count() === 0, 'manual jobs must run despite feed opt-in and read state');
+$manualUpdates = array_slice($dao->updates, -2);
+foreach ($manualUpdates as $manualUpdate) {
+	$check($manualUpdate['is_read'] === null && $manualUpdate['is_favorite'] === null, 'manual queued writes must preserve read/favorite state');
+}
+
+// A manual click while an automatic job is in flight must not be lost if the article is read meanwhile.
+$wq->enqueue(10, 'auto-promoted', $now);
+$dao->put(new FreshRSS_Entry(10, 'auto-promoted', 'https://news.example/promote', '<p>body</p>', false));
+$promoteStats = QueueWorker::run($ext, $dao, $wq, 1, 0, static function () use ($dao, $wq, $now): array {
+	$wq->enqueue(10, 'auto-promoted', $now, true);
+	$dao->searchByGuid(10, 'auto-promoted')->_isRead(true);
+	return ['summary' => 'first result', 'source' => 'article'];
+}, null, static fn (): int => $now);
+$check($promoteStats['summarized'] === 0 && $wq->count() === 1 && $wq->snapshot()[0]['manual'], 'in-flight promotion must survive stale automatic cleanup');
+$promoteStats = QueueWorker::run($ext, $dao, $wq, 0, 0, static fn (): array => ['summary' => 'manual result', 'source' => 'article'], null, static fn (): int => $now);
+$check($promoteStats['summarized'] === 1 && $wq->count() === 0, 'promoted manual job must be processed even after the article is read');
+
+// A manual job enqueued during an automatic summary runs before the remaining autos in this invocation.
+$priorityQueue = new AutoQueue($tempDir . DIRECTORY_SEPARATOR . 'priority-worker');
+$priorityQueue->enqueue(10, 'priority-first', $now);
+$priorityQueue->enqueue(10, 'priority-last', $now);
+$dao->put(new FreshRSS_Entry(10, 'priority-first', 'https://news.example/priority-first', '<p>first</p>', false));
+$dao->put(new FreshRSS_Entry(10, 'priority-last', 'https://news.example/priority-last', '<p>last</p>', false));
+$priorityOrder = [];
+$priorityStats = QueueWorker::run($ext, $dao, $priorityQueue, 0, 0, static function ($extension, string $link) use ($dao, $priorityQueue, $now, &$priorityOrder): array {
+	if (str_ends_with($link, '/priority-first')) {
+		$priorityQueue->enqueue(99, 'priority-manual', $now, true);
+		$dao->put(new FreshRSS_Entry(99, 'priority-manual', 'https://news.example/priority-manual', '<p>manual</p>', false));
+	}
+	$priorityOrder[] = basename($link);
+	return ['summary' => 'priority result', 'source' => 'article'];
+}, null, static fn (): int => $now);
+$check($priorityOrder === ['priority-first', 'priority-manual', 'priority-last'], 'manual work enqueued during an automatic job must run next in the same worker invocation');
+$check($priorityStats['summarized'] === 3 && $priorityQueue->count() === 0, 'same-run priority pass must finish all three jobs');
+
+// Refreshing priority during a run must not retry an already-failed/missing item or exceed maxItems.
+$boundedQueue = new AutoQueue($tempDir . DIRECTORY_SEPARATOR . 'bounded-worker');
+$boundedQueue->enqueue(10, 'bounded-missing', $now);
+$boundedQueue->enqueue(10, 'bounded-failure', $now);
+$boundedQueue->enqueue(10, 'bounded-tail', $now);
+$dao->put(new FreshRSS_Entry(10, 'bounded-failure', 'https://news.example/bounded-failure', '<p>failure</p>', false));
+$dao->put(new FreshRSS_Entry(10, 'bounded-tail', 'https://news.example/bounded-tail', '<p>tail</p>', false));
+$missingLookups = 0;
+$dao->onLookup = static function (int $feedId, string $guid) use (&$missingLookups): void {
+	if ($guid === 'bounded-missing') $missingLookups++;
+};
+$boundedOrder = [];
+$boundedStats = QueueWorker::run($ext, $dao, $boundedQueue, 2, 0, static function ($extension, string $link) use ($dao, $boundedQueue, $now, &$boundedOrder): array {
+	$boundedOrder[] = basename($link);
+	if (str_ends_with($link, '/bounded-failure')) {
+		$boundedQueue->enqueue(99, 'bounded-manual', $now, true);
+		$dao->put(new FreshRSS_Entry(99, 'bounded-manual', 'https://news.example/bounded-manual', '<p>manual</p>', false));
+		throw new RuntimeException('expected test failure');
+	}
+	return ['summary' => 'bounded result', 'source' => 'article'];
+}, null, static fn (): int => $now);
+$dao->onLookup = null;
+$boundedRemaining = array_column($boundedQueue->snapshot(), 'guid');
+$check($boundedOrder === ['bounded-failure', 'bounded-manual'], 'new manual work must follow the failed auto without repeating it');
+$check($missingLookups === 1, 'a missing entry must be checked only once in a worker invocation');
+$check($boundedStats['processed'] === 2 && $boundedStats['retried'] === 1 && $boundedQueue->snapshot()[1]['attempts'] === 1, 'failed item must be retried later, not repeatedly within the run');
+$check($boundedRemaining === ['bounded-missing', 'bounded-failure', 'bounded-tail'], 'maxItems=2 must leave the next automatic item queued');
 
 echo "auto queue fixture passed\n";

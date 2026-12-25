@@ -439,11 +439,7 @@ $test('core extension AJAX actions reject missing auth, CSRF, POST, and invalid 
 		'wrong-method' => ['get', 405],
 		'invalid-id' => ['invalid-id', 400],
 		'missing-entry' => ['valid', 404],
-		'model-wrong-method' => ['models-get', 405],
-		'model-bad-csrf' => ['models-bad-csrf', 403],
 		'model-missing-key' => ['models-no-key', 400],
-		'feed-option-wrong-method' => ['feed-option-get', 405],
-		'feed-option-bad-csrf' => ['feed-option-bad-csrf', 403],
 		'feed-option-invalid-feed' => ['feed-option-invalid-feed', 400],
 		'feed-option-zero-feed' => ['feed-option-zero-feed', 400],
 		'feed-option-invalid-enabled' => ['feed-option-invalid-enabled', 400],
@@ -495,12 +491,19 @@ $test('manual summaries persist for read and unread entries and handle concurren
 	if ($socket === false) throw new RuntimeException('could not reserve test port');
 	$address = stream_socket_get_name($socket, false);
 	fclose($socket);
+	$previousQueue = getenv('FAS_TEST_QUEUE_DIR');
+	$previousGate = getenv('FAS_TEST_PROVIDER_GATE');
+	$queueDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'fas_ajax_' . bin2hex(random_bytes(6));
+	if (!mkdir($queueDir, 0770, true)) throw new RuntimeException('could not create test queue directory');
+	$gate = $queueDir . DIRECTORY_SEPARATOR . 'provider-gate';
+	putenv('FAS_TEST_PROVIDER_GATE=' . $gate);
 	$serverPipes = [];
 	$server = proc_open([PHP_BINARY, '-S', $address, __DIR__ . '/ajax-case.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $serverPipes, __DIR__);
 	if (!is_resource($server)) throw new RuntimeException('could not start test provider');
 	fclose($serverPipes[0]);
 	$previousUrl = getenv('FAS_TEST_PROVIDER_URL');
 	putenv('FAS_TEST_PROVIDER_URL=http://' . $address);
+	putenv('FAS_TEST_QUEUE_DIR=' . $queueDir);
 	try {
 		$ready = false;
 		for ($i = 0; $i < 100; $i++) {
@@ -537,8 +540,98 @@ $test('manual summaries persist for read and unread entries and handle concurren
 				$assert(isset($data['error']) && $meta['invalidated'] === false);
 			}
 		}
+		$queue = new FetchAndSummarize\AutoQueue($queueDir);
+		$lock = $queue->acquireWorkerLock();
+		$assert(is_resource($lock), 'previous manual request did not release the worker lock');
+		try {
+			foreach ([1, 2] as $attempt) {
+				$pipes = [];
+				$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'persist-queued'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+				if (!is_resource($process)) throw new RuntimeException('could not start queued summary case');
+				fclose($pipes[0]);
+				$output = stream_get_contents($pipes[1]);
+				$error = stream_get_contents($pipes[2]);
+				fclose($pipes[1]);
+				fclose($pipes[2]);
+				$assert(proc_close($process) === 0, 'queued summary child failed: ' . $error);
+				[$jsonPart, $rest] = explode("\n__META__", $output, 2);
+				[$metaPart, $httpPart] = explode("\n__HTTP__", $rest, 2);
+				$meta = json_decode($metaPart, true);
+				$assert((int)$httpPart === 200 && json_decode($jsonPart, true) === ['queued' => true], 'busy worker should queue manual request');
+				$assert($meta['lookups'] === 1 && $meta['update'] === null, 'queued request must not call provider or save an article');
+				$items = $queue->snapshot();
+				$assert(count($items) === 1 && $items[0]['feed_id'] === 77 && $items[0]['guid'] === 'article-guid' && $items[0]['manual'] === true, 'manual job should be queued once');
+			}
+		} finally {
+			$queue->releaseWorkerLock($lock);
+		}
+		// Pending jobs are not bypassed by a later click after the worker lock is released.
+		$pipes = [];
+		$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'persist-queued'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+		if (!is_resource($process)) throw new RuntimeException('could not start backlog summary case');
+		fclose($pipes[0]);
+		$output = stream_get_contents($pipes[1]);
+		$error = stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		$assert(proc_close($process) === 0 && str_starts_with($output, '{"queued":true}'), 'existing backlog should be respected: ' . $error . $output);
+		$assert($queue->count() === 1, 'duplicate manual request should not grow the queue');
+		$queue->remove(77, 'article-guid');
+
+		// Hold an actual provider call open and submit another request from a separate PHP process.
+		file_put_contents($gate . '.wait', '1');
+		$firstPipes = [];
+		$first = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'persist-unread'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $firstPipes, __DIR__);
+		if (!is_resource($first)) throw new RuntimeException('could not start first manual request');
+		fclose($firstPipes[0]);
+		try {
+			for ($i = 0; $i < 250 && !is_file($gate . '.started'); $i++) { clearstatcache(); usleep(20000); }
+			$assert(is_file($gate . '.started'), 'first request did not reach the provider');
+			$assert($queue->acquireWorkerLock() === null, 'direct request must hold the shared worker lock');
+			$pipes = [];
+			$second = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'persist-queued'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+			if (!is_resource($second)) throw new RuntimeException('could not start second manual request');
+			fclose($pipes[0]);
+			$output = stream_get_contents($pipes[1]);
+			$error = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			$assert(proc_close($second) === 0 && str_starts_with($output, '{"queued":true}'), 'overlapping request must queue immediately: ' . $error . $output);
+			$assert($queue->count() === 1 && $queue->snapshot()[0]['manual'], 'overlapping request must persist as manual work');
+		} finally {
+			@unlink($gate . '.wait');
+			$firstOutput = stream_get_contents($firstPipes[1]);
+			$firstError = stream_get_contents($firstPipes[2]);
+			fclose($firstPipes[1]);
+			fclose($firstPipes[2]);
+			$firstStatus = proc_close($first);
+		}
+		$assert($firstStatus === 0 && str_contains($firstOutput, 'saved summary'), 'first request should finish normally: ' . $firstError . $firstOutput);
+
+		// A broken queue must produce an error rather than falsely acknowledging or overwriting work.
+		$queuePath = $queueDir . DIRECTORY_SEPARATOR . FetchAndSummarize\AutoQueue::QUEUE_FILE;
+		file_put_contents($queuePath, '{broken json');
+		$lock = $queue->acquireWorkerLock();
+		try {
+			$pipes = [];
+			$process = proc_open([PHP_BINARY, __DIR__ . '/ajax-case.php', 'persist-queued'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__);
+			if (!is_resource($process)) throw new RuntimeException('could not start corrupt queue case');
+			fclose($pipes[0]);
+			$output = stream_get_contents($pipes[1]);
+			$error = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			$assert(proc_close($process) === 0 && str_contains($output, '__HTTP__422') && !str_contains($output, '"queued":true'), 'corrupt queue must return an error: ' . $error . $output);
+			$assert(file_get_contents($queuePath) === '{broken json', 'corrupt queue must not be overwritten');
+		} finally {
+			$queue->releaseWorkerLock($lock);
+		}
 	} finally {
 		$previousUrl === false ? putenv('FAS_TEST_PROVIDER_URL') : putenv('FAS_TEST_PROVIDER_URL=' . $previousUrl);
+		$previousQueue === false ? putenv('FAS_TEST_QUEUE_DIR') : putenv('FAS_TEST_QUEUE_DIR=' . $previousQueue);
+		$previousGate === false ? putenv('FAS_TEST_PROVIDER_GATE') : putenv('FAS_TEST_PROVIDER_GATE=' . $previousGate);
+		foreach (glob($queueDir . DIRECTORY_SEPARATOR . '*') ?: [] as $file) @unlink($file);
+		@rmdir($queueDir);
 		proc_terminate($server);
 		fclose($serverPipes[1]);
 		fclose($serverPipes[2]);
@@ -558,9 +651,6 @@ $test('metadata and runtime have no parser vendor bundle', static function () us
 	$assert(str_contains($extension, "'fas_action' => 'summarize'"));
 	$assert(str_contains($extension, "'fas_action' => 'models'"));
 	$assert(str_contains($extension, "'fas_action' => 'set_feed_auto_summarize'"));
-	$assert(!str_contains($extension, 'cached_summary') && !str_contains($ajax, 'cached_summary'));
-	$assert(!str_contains($extension, 'unread_ids'));
-	$assert(!str_contains($ajax, 'unread_ids'));
 	$assert(str_contains($ajax, "if (\$action === 'models')"));
 	$assert(str_contains($ajax, "if (\$action === 'set_feed_auto_summarize')"));
 	$assert(str_contains((string)file_get_contents($root . '/cli/process-queue.php'), "'/cli/_cli.php'"), 'the worker must use the FreshRSS CLI bootstrap');

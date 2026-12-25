@@ -4,15 +4,6 @@ declare(strict_types=1);
 class Minz_Extension {
 	public function handleConfigureAction(): void {}
 	public function getName(): string { return 'FetchAndSummarize'; }
-	protected function saveFile(string $filename, string $content): void { $GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename] = $content; }
-	protected function removeFile(string $filename): void {
-		$GLOBALS['fas_remove_calls']++;
-		if ($GLOBALS['fas_remove_failure'] === 'throw') throw new RuntimeException('remove failed');
-		if ($GLOBALS['fas_remove_failure'] !== 'noop') unset($GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename]);
-	}
-	public function hasFile(string $filename): bool { return isset($GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename]); }
-	public function getFile(string $filename): ?string { return $GLOBALS['fas_files'][$GLOBALS['fas_user']][$filename] ?? null; }
-	protected function getExtensionUserPath(): string { return $GLOBALS['fas_ext_dir']; }
 }
 final class FreshRSS_TestUserConfiguration {
 	public array $extensions = [
@@ -51,11 +42,6 @@ function _t(string $key): string { return $key; }
 $scenario = $argv[1] ?? 'save';
 $GLOBALS['fas_user_conf'] = new FreshRSS_TestUserConfiguration();
 $GLOBALS['fas_notification'] = null;
-$GLOBALS['fas_user'] = 'alice';
-$GLOBALS['fas_files'] = [];
-$GLOBALS['fas_remove_calls'] = 0;
-$GLOBALS['fas_remove_failure'] = '';
-$GLOBALS['fas_ext_dir'] = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'fas_cfg_' . getmypid();
 $_POST = [
 	'_csrf' => 'test-token',
 	'provider' => 'openai',

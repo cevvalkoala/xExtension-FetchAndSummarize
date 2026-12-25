@@ -17,30 +17,51 @@ final class AutoQueue {
 		$this->directory = rtrim($directory, "/\\");
 	}
 
-	public function enqueue(int $feedId, string $guid, int $now): bool {
+	public function enqueue(int $feedId, string $guid, int $now, bool $manual = false): bool {
 		if ($feedId < 1 || trim($guid) === '') {
 			return false;
 		}
-		return $this->withQueueLock(function () use ($feedId, $guid, $now): bool {
+		return $this->withQueueLock(function () use ($feedId, $guid, $now, $manual): bool {
 			$items = $this->readItemsUnlocked();
-			foreach ($items as $item) {
+			$newItem = null;
+			foreach ($items as $index => $item) {
 				if ($item['feed_id'] === $feedId && $item['guid'] === $guid) {
+					if ($manual && !$item['manual']) {
+						$item['manual'] = true;
+						$item['attempts'] = 0;
+						$newItem = $item;
+						array_splice($items, $index, 1);
+						break;
+					}
 					return false;
 				}
 			}
-			$items[] = [
+			$newItem ??= [
 				'feed_id' => $feedId,
 				'guid' => $guid,
 				'queued_at' => $now,
 				'attempts' => 0,
+				'manual' => $manual,
 			];
+			if ($manual) {
+				// Keep manual requests FIFO, ahead of automatic work, including queues written by older versions.
+				$manualItems = [];
+				$automaticItems = [];
+				foreach ($items as $item) {
+					if ($item['manual']) $manualItems[] = $item;
+					else $automaticItems[] = $item;
+				}
+				$items = array_merge($manualItems, [$newItem], $automaticItems);
+			} else {
+				$items[] = $newItem;
+			}
 			$this->writeItemsUnlocked($items);
 			return true;
 		});
 	}
 
 	/**
-	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int}>
+	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int,manual:bool}>
 	 */
 	public function snapshot(): array {
 		if (!is_file($this->queuePath())) {
@@ -49,16 +70,17 @@ final class AutoQueue {
 		return $this->withQueueLock(fn (): array => $this->readItemsUnlocked());
 	}
 
-	public function updateItem(int $feedId, string $guid, int $attempts): void {
+	// The worker's snapshot may be stale if an automatic job was promoted to manual in the meantime.
+	public function updateItem(int $feedId, string $guid, int $attempts, ?bool $expectedManual = null): void {
 		if ($feedId < 1 || trim($guid) === '' || !is_file($this->queuePath())) {
 			return;
 		}
 		$attempts = max(0, $attempts);
-		$this->withQueueLock(function () use ($feedId, $guid, $attempts): void {
+		$this->withQueueLock(function () use ($feedId, $guid, $attempts, $expectedManual): void {
 			$items = $this->readItemsUnlocked();
 			$changed = false;
 			foreach ($items as &$item) {
-				if ($item['feed_id'] === $feedId && $item['guid'] === $guid) {
+				if ($item['feed_id'] === $feedId && $item['guid'] === $guid && ($expectedManual === null || $item['manual'] === $expectedManual)) {
 					$item['attempts'] = $attempts;
 					$changed = true;
 					break;
@@ -71,15 +93,16 @@ final class AutoQueue {
 		});
 	}
 
-	public function remove(int $feedId, string $guid): void {
+	// An expected type prevents stale automatic cleanup from deleting a promoted manual request.
+	public function remove(int $feedId, string $guid, ?bool $expectedManual = null): void {
 		if ($feedId < 1 || trim($guid) === '' || !is_file($this->queuePath())) {
 			return;
 		}
-		$this->withQueueLock(function () use ($feedId, $guid): void {
+		$this->withQueueLock(function () use ($feedId, $guid, $expectedManual): void {
 			$items = $this->readItemsUnlocked();
 			$filtered = array_values(array_filter(
 				$items,
-				static fn (array $item): bool => !($item['feed_id'] === $feedId && $item['guid'] === $guid)
+				static fn (array $item): bool => !($item['feed_id'] === $feedId && $item['guid'] === $guid && ($expectedManual === null || $item['manual'] === $expectedManual))
 			));
 			if (count($filtered) === count($items)) {
 				return;
@@ -169,7 +192,7 @@ final class AutoQueue {
 	}
 
 	/**
-	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int}>
+	 * @return list<array{feed_id:int,guid:string,queued_at:int,attempts:int,manual:bool}>
 	 */
 	private function readItemsUnlocked(): array {
 		$path = $this->queuePath();
@@ -178,12 +201,12 @@ final class AutoQueue {
 		}
 		$raw = @file_get_contents($path);
 		if (!is_string($raw) || $raw === '') {
-			return [];
+			throw new \RuntimeException('Could not read the summary queue; the existing file was left untouched.');
 		}
 		$decoded = json_decode($raw, true);
 		$items = is_array($decoded) ? ($decoded['items'] ?? null) : null;
-		if (!is_array($items)) {
-			return [];
+		if (!is_array($items) || !array_is_list($items)) {
+			throw new \RuntimeException('The summary queue is invalid; the existing file was left untouched.');
 		}
 		$valid = [];
 		foreach ($items as $item) {
@@ -196,21 +219,23 @@ final class AutoQueue {
 				|| !is_int($item['queued_at'] ?? null)
 				|| !is_int($item['attempts'] ?? null)
 				|| $item['attempts'] < 0
+				|| (array_key_exists('manual', $item) && !is_bool($item['manual']))
 			) {
-				continue;
+				throw new \RuntimeException('The summary queue contains an invalid item; the existing file was left untouched.');
 			}
 			$valid[] = [
 				'feed_id' => $item['feed_id'],
 				'guid' => $item['guid'],
 				'queued_at' => $item['queued_at'],
 				'attempts' => $item['attempts'],
+				'manual' => ($item['manual'] ?? false) === true,
 			];
 		}
 		return $valid;
 	}
 
 	/**
-	 * @param list<array{feed_id:int,guid:string,queued_at:int,attempts:int}> $items
+	 * @param list<array{feed_id:int,guid:string,queued_at:int,attempts:int,manual:bool}> $items
 	 */
 	private function writeItemsUnlocked(array $items): void {
 		$encoded = json_encode(
