@@ -7,10 +7,11 @@ if (PHP_SAPI !== 'cli') {
 	exit("This script can only be run from the command line.\n");
 }
 
-$options = getopt('', ['user:', 'freshrss-path:', 'max-items:', 'max-seconds:']);
+$options = getopt('', ['user:', 'freshrss-path:', 'max-items:', 'max-seconds:', 'status']);
+$statusOnly = array_key_exists('status', $options);
 $user = is_string($options['user'] ?? null) ? trim($options['user']) : '';
 if ($user === '') {
-	fwrite(STDERR, "Usage: php process-queue.php --user=<username> [--freshrss-path=<dir>] [--max-items=<n>] [--max-seconds=<n>]\n");
+	fwrite(STDERR, "Usage: php process-queue.php --user=<username> [--freshrss-path=<dir>] [--max-items=<n>] [--max-seconds=<n>] [--status]\n");
 	exit(1);
 }
 
@@ -40,7 +41,7 @@ if (!is_file($freshrssCli)) {
 }
 
 // FreshRSS's own CLI bootstrap: constants, autoloader, system configuration, extensions, and translations.
-fwrite(STDERR, "Starting FetchAndSummarize worker; loading FreshRSS...\n");
+fwrite(STDERR, $statusOnly ? "Checking FetchAndSummarize queue; loading FreshRSS...\n" : "Starting FetchAndSummarize worker; loading FreshRSS...\n");
 require $freshrssCli;
 fwrite(STDERR, "Loading FreshRSS user and extensions...\n");
 cliInitUser($user);
@@ -56,11 +57,27 @@ if (!$extension instanceof FetchAndSummarizeExtension) {
 	exit(1);
 }
 
+$queue = $extension->getAutoQueue();
+if ($statusOnly) {
+	try {
+		$lock = $queue->acquireWorkerLock();
+		$active = $lock === null;
+		$queue->releaseWorkerLock($lock);
+		$items = $queue->snapshot();
+		$manual = count(array_filter($items, static fn (array $item): bool => $item['manual']));
+		echo sprintf("status=%s queued=%d manual=%d automatic=%d\n", $active ? 'active' : 'idle', count($items), $manual, count($items) - $manual);
+		exit(0);
+	} catch (Throwable $e) {
+		fwrite(STDERR, 'Could not inspect the summary queue (' . get_class($e) . ").\n");
+		exit(1);
+	}
+}
+
 fwrite(STDERR, "FreshRSS loaded; opening the article database and queue...\n");
 $stats = FetchAndSummarize\QueueWorker::run(
 	$extension,
 	FreshRSS_Factory::createEntryDao(),
-	$extension->getAutoQueue(),
+	$queue,
 	$maxItems,
 	$maxSeconds,
 	progress: static function (string $message): void {
@@ -69,7 +86,7 @@ $stats = FetchAndSummarize\QueueWorker::run(
 );
 
 if ($stats['locked']) {
-	echo "Another worker is already running for this user; nothing to do.\n";
+	echo "Another worker or F&S request is already running for this user; nothing to do.\n";
 	exit(0);
 }
 if ($stats['invalid_config']) {

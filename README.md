@@ -146,6 +146,16 @@ Only articles that arrive **from now on** are summarized. For older ones, use th
 
 Queued button requests take priority over waiting automatic jobs, while keeping their order relative to other button requests. A running worker checks for them after its current article. If the current task is a direct F&S request, the scheduled worker picks them up on its next run. A worker that reaches its configured item or time limit also leaves the rest for a later run. Reload the article to see its summary. If the worker is not scheduled or running, queued requests remain pending until it is run. As with automatic jobs, the worker retries failures up to three times.
 
+#### Check the queue
+
+To check the queue without starting a worker, add `--status`:
+
+```sh
+sudo -u www-data php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=cevvalkoala --status
+```
+
+For Docker, add `--status` to the Docker command in Step 1 instead. The output looks like `status=active queued=4 manual=1 automatic=3`. `active` means a worker or an F&S request holds the user's worker lock; `idle` means it was free when checked. `queued` includes a queued article currently being processed, but does not include a direct F&S request. Counts and lock state can change while the check runs.
+
 ## Updating
 
 **Regular server:**
@@ -168,6 +178,9 @@ Your settings are stored elsewhere and are kept.
 **Coming from version 2.1 or earlier?** Older manual summaries were stored in a separate cache. They are not migrated or displayed in version 2.2; the old `summaries.json` file is left untouched. You can create a new permanent summary with the F&S button.
 
 ## Troubleshooting
+
+**The worker says `Another worker or F&S request is already running`**
+Another worker or a direct F&S request holds the lock, so this invocation exits without starting duplicate work. Use `--status` as shown above to inspect the queue while it is running. A large queue or a slow provider can keep it active for several minutes. The lock is released when its process exits; do not delete the lock file to stop it.
 
 **The worker appears to hang**
 The worker may be fetching an article or waiting for the AI provider. Test one item with `sudo -u www-data php /var/www/freshrss/public/extensions/xExtension-FetchAndSummarize/cli/process-queue.php --user=cevvalkoala --max-items=1`. A single item can take several minutes. If it still does not finish, check FreshRSS logs and connectivity to the configured provider. Pressing Ctrl+C interrupts the run; an unfinished article can be attempted again later and may incur another provider charge.
@@ -239,6 +252,7 @@ Worker options:
 | `--freshrss-path=DIR` | FreshRSS folder, if it isn't found automatically |
 | `--max-items=N` | Stop after N articles (default: no limit) |
 | `--max-seconds=N` | Don't start another article after N seconds (default: no limit) |
+| `--status` | Report the worker lock state and queue counts without processing articles |
 
 Default API addresses:
 

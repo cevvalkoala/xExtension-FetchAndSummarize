@@ -263,6 +263,81 @@ $test('auto-summarize queue, hooks, and worker enforce safety and limits', stati
 	$assert($status === 0 && trim($output) === 'auto queue fixture passed', 'auto queue child failed: ' . $error . $output);
 });
 
+$test('CLI status is read-only, available under lock, and safe for corrupt queues', static function () use ($assert): void {
+	$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'fas_cli_status_' . bin2hex(random_bytes(6));
+	$freshrssPath = $root . DIRECTORY_SEPARATOR . 'freshrss';
+	$queueDir = $root . DIRECTORY_SEPARATOR . 'queue';
+	$fixtureDir = $freshrssPath . DIRECTORY_SEPARATOR . 'cli';
+	if (!mkdir($fixtureDir, 0770, true) || !mkdir($queueDir, 0770, true)) {
+		throw new RuntimeException('could not create CLI status test directories');
+	}
+	if (!copy(__DIR__ . '/status-freshrss-cli.php', $fixtureDir . DIRECTORY_SEPARATOR . '_cli.php')) {
+		throw new RuntimeException('could not install fake FreshRSS CLI bootstrap');
+	}
+	$previousProjectRoot = getenv('FAS_TEST_PROJECT_ROOT');
+	$previousQueueDir = getenv('FAS_TEST_QUEUE_DIR');
+	putenv('FAS_TEST_PROJECT_ROOT=' . dirname(__DIR__));
+	putenv('FAS_TEST_QUEUE_DIR=' . $queueDir);
+	$queue = new FetchAndSummarize\AutoQueue($queueDir);
+	$workerLock = null;
+	try {
+		$runStatus = static function () use ($freshrssPath): array {
+			$pipes = [];
+			$process = proc_open(
+				[PHP_BINARY, dirname(__DIR__) . '/cli/process-queue.php', '--user=status-test', '--freshrss-path=' . $freshrssPath, '--status'],
+				[0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+				$pipes,
+				__DIR__
+			);
+			if (!is_resource($process)) throw new RuntimeException('could not start CLI status subprocess');
+			fclose($pipes[0]);
+			$stdout = stream_get_contents($pipes[1]);
+			$stderr = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			return ['exit' => proc_close($process), 'stdout' => $stdout, 'stderr' => $stderr];
+		};
+
+		$idle = $runStatus();
+		$assert(!is_file($queueDir . DIRECTORY_SEPARATOR . FetchAndSummarize\AutoQueue::QUEUE_FILE), 'idle status must not create a queue file');
+
+		$assert($queue->enqueue(10, 'automatic-one', 1000), 'could not queue automatic item one');
+		$assert($queue->enqueue(11, 'manual-one', 1001, true), 'could not queue manual item');
+		$assert($queue->enqueue(12, 'automatic-two', 1002), 'could not queue automatic item two');
+		$queuePath = $queueDir . DIRECTORY_SEPARATOR . FetchAndSummarize\AutoQueue::QUEUE_FILE;
+		$before = file_get_contents($queuePath);
+		$workerLock = $queue->acquireWorkerLock();
+		$assert(is_resource($workerLock), 'could not acquire shared worker lock for status test');
+		$active = $runStatus();
+		$assert($active['exit'] === 0 && $active['stdout'] === "status=active queued=3 manual=1 automatic=2\n", 'locked active status must report exact counts: ' . $active['stdout'] . $active['stderr']);
+		$assert(file_get_contents($queuePath) === $before, 'status must leave queued jobs unchanged');
+		$assert($queue->acquireWorkerLock() === null, 'status must not release or replace the held worker lock');
+		$queue->releaseWorkerLock($workerLock);
+		$workerLock = null;
+		$idleWithItems = $runStatus();
+		$assert($idleWithItems['exit'] === 0 && $idleWithItems['stdout'] === "status=idle queued=3 manual=1 automatic=2\n", 'idle status must still report pending items: ' . $idleWithItems['stdout'] . $idleWithItems['stderr']);
+		$assert(file_get_contents($queuePath) === $before, 'idle status must leave queued jobs unchanged');
+
+		$corrupt = '{"items":["PRIVATE-QUEUE-CONTENT-DO-NOT-LEAK"';
+		file_put_contents($queuePath, $corrupt);
+		$invalid = $runStatus();
+		$assert($invalid['exit'] !== 0 && $invalid['stdout'] === '', 'corrupt queue must fail without status output: ' . $invalid['stdout']);
+		$assert(!str_contains($invalid['stderr'], 'PRIVATE-QUEUE-CONTENT-DO-NOT-LEAK'), 'corrupt queue error exposed queue contents');
+		$assert(file_get_contents($queuePath) === $corrupt, 'corrupt queue must remain untouched');
+		$assert($idle['exit'] === 0 && $idle['stdout'] === "status=idle queued=0 manual=0 automatic=0\n", 'empty idle status must report zero counts: ' . $idle['stdout'] . $idle['stderr']);
+	} finally {
+		$queue->releaseWorkerLock($workerLock);
+		$previousProjectRoot === false ? putenv('FAS_TEST_PROJECT_ROOT') : putenv('FAS_TEST_PROJECT_ROOT=' . $previousProjectRoot);
+		$previousQueueDir === false ? putenv('FAS_TEST_QUEUE_DIR') : putenv('FAS_TEST_QUEUE_DIR=' . $previousQueueDir);
+		foreach (glob($queueDir . DIRECTORY_SEPARATOR . '*') ?: [] as $file) @unlink($file);
+		@rmdir($queueDir);
+		@unlink($fixtureDir . DIRECTORY_SEPARATOR . '_cli.php');
+		@rmdir($fixtureDir);
+		@rmdir($freshrssPath);
+		@rmdir($root);
+	}
+});
+
 $test('settings reject invalid providers, models, and API URL schemes', static function () use ($assert, $throws): void {
 	$throws(static fn () => Settings::validate('unknown', 'model', 'https://api.example', ''), InvalidArgumentException::class);
 	$throws(static fn () => Settings::validate('openai', 'bad model', 'https://api.openai.com/v1', ''), InvalidArgumentException::class);
