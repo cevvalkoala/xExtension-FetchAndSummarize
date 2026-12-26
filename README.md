@@ -8,6 +8,8 @@ A [FreshRSS](https://freshrss.org/) extension that summarizes articles with AI.
 
 The extension downloads the original web page and summarizes that. If the website blocks the download, it summarizes the text included in the feed instead, and says so above the summary.
 
+The summaries are made a part of the feed item. So, the original feed item is altered by the extension. However, this has the benefit of enabling mobile apps to make use of the summaries.
+
 ## Vibecoding disclaimer
 **This extension was built entirely with AI.** I don't know much about FreshRSS extensions and I'm a novice with PHP, so I won't claim to understand every detail. I understand if you have reservations about that. You are welcome to read, use, fix, or change the code.
 
